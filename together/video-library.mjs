@@ -1,6 +1,6 @@
 import {createHash, randomBytes} from 'node:crypto';
 import {createWriteStream, readFileSync, renameSync, statSync, writeFileSync} from 'node:fs';
-import {mkdir, readdir, rm} from 'node:fs/promises';
+import {mkdir, readdir, rm, stat} from 'node:fs/promises';
 import path from 'node:path';
 import {Transform} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
@@ -97,5 +97,27 @@ export async function openVideoLibrary(data) {
       await rm(temporary,{force:true});
     }
   }
-  return {list,select,restore,save};
+  async function remove(assetId) {
+    const asset=assets.get(assetId);
+    if(!asset)return;
+    await rm(assetPath(asset),{force:true});
+    assets.delete(asset.id);
+    writeFileSync(index+'.tmp',JSON.stringify({videos:[...assets.values()]}),{mode:0o600});
+    renameSync(index+'.tmp',index);
+  }
+  async function usage(video){
+    const root=video.path+'.hls';
+    // Count only cache files for this library entry. Never follow symlinks.
+    const files=await readdir(root,{recursive:true,withFileTypes:true}).catch(()=>[]);
+    let bytes=0,cover=false;
+    for(let i=0;i<files.length;i+=32){
+      await Promise.all(files.slice(i,i+32).filter(e=>e.isFile()).map(async e=>{
+        if(e.name==='preview.jpg')cover=true;
+        const info=await stat(path.join(e.parentPath||e.path,e.name)).catch(()=>null);
+        bytes+=info?.size||0;
+      }));
+    }
+    return {bytes,cover};
+  }
+  return {list,select,restore,save,remove,usage};
 }

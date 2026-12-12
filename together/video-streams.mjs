@@ -1,9 +1,9 @@
 import {spawn} from 'node:child_process';
-import {mkdir,readFile,rm,stat} from 'node:fs/promises';
+import {mkdir,readFile,rm,stat,rename} from 'node:fs/promises';
 import path from 'node:path';
 
 const jobs=new Map();
-let chain=Promise.resolve();
+let chain=Promise.resolve(),probes=Promise.resolve();
 const segmentPattern=/^part-\d{6,}\.m4s$/;
 const bitrates={360:650,480:1300,720:2800,1080:5000};
 
@@ -28,9 +28,10 @@ export function describeStreams(video) {
   const job=jobs.get(video.path);
   if(!job)return {status:'pending',variants:[]};
   return {
+    audio:job.audio||[],subtitles:job.subtitles||[],preview:!!job.preview,
     status:job.status,revision:job.revision,duration:job.duration,error:job.error||null,
-    variants:job.variants.map(({id,height,bandwidth,ready,failed,processing})=>({
-      id,height,bandwidth,ready,failed,processing:!!processing,requested:job.requests.has(id)
+    variants:job.variants.map(({id,height,bandwidth,ready,failed,processing,through,audio=0})=>({
+      id,height,bandwidth,audio,ready,failed,through,partial:!!through&&!ready&&!failed,processing:!!processing,requested:job.requests.has(id)
     }))
   };
 }
@@ -51,6 +52,11 @@ async function inspectStreams(job) {
   const track=info.streams.find(stream=>stream.codec_type==='video'&&!stream.disposition?.attached_pic);
   if(!track)throw new Error('No video track');
   const audio=info.streams.find(stream=>stream.codec_type==='audio');
+  const tracks=type=>info.streams.filter(s=>s.codec_type===type).map((s,i)=>({
+    index:s.index,name:[s.tags?.title||'Дорожка '+(i+1),s.tags?.language==='und'?null:s.tags?.language].filter(Boolean).join(' · '),codec:s.codec_name
+  }));
+  job.audio=tracks('audio');
+  job.subtitles=tracks('subtitle').filter(s=>['subrip','ass','ssa','webvtt','mov_text','text'].includes(s.codec));
   job.videoTrack=track.index;
   job.duration=Number(info.format.duration);
   const height=Number(track.height);
@@ -59,6 +65,10 @@ async function inspectStreams(job) {
   if(!heights.length)heights.push(Math.max(2,Math.floor(height/2)*2));
   job.variants=heights.map(value=>({id:String(value),height:value,bandwidth:((bitrates[value]||900)+160)*1000,ready:false,failed:false}));
   job.requests.add(job.variants[0].id);
+  const base=[...job.variants];
+  for(let audio=1;audio<job.audio.length;audio++){
+    for(const v of base)job.variants.push({...v,id:v.id+'-a'+audio,audio});
+  }
   if(canRemux) {
     job.variants.unshift({id:'source',height,bandwidth:Number(info.format.bit_rate)||Math.round((height/360)**1.7*1300000),ready:false,failed:false});
     job.requests.add('source');
@@ -68,23 +78,40 @@ async function inspectStreams(job) {
   }));
 }
 
-async function encodeVariant(job,variant) {
+// EVENT playlists grow atomically. Publish a short playable prefix while FFmpeg
+// is still writing the rest, and only offer completed tracks for adaptive mixing.
+async function encodeVariant(job,variant,notify,hardware) {
   const directory=path.join(job.directory,variant.id);
   await mkdir(directory,{recursive:true});
   if(job.cancelled)return;
+  // Do not expose a manifest left by an interrupted encode.
+  await rm(path.join(directory,'index.m3u8'),{force:true});
   const args=['-hide_banner','-loglevel','error','-nostdin','-y','-threads','2','-filter_threads','2',
-    '-i',job.video.path,'-map','0:'+job.videoTrack,'-map','0:a:0?','-sn','-dn'];
+    '-i',job.video.path,'-map','0:'+job.videoTrack,'-map','0:a:'+(variant.audio||0)+'?','-sn','-dn'];
   if(variant.id==='source')args.push('-c','copy');
   else {
     const rate=bitrates[variant.height]||900;
-    args.push('-vf',`scale=-2:${variant.height}`,'-c:v','libx264','-preset','superfast','-crf','26',
+    args.push('-vf',`scale=-2:${variant.height}`,'-c:v',
+      ...(hardware?['h264_videotoolbox','-b:v',rate+'k']:['libx264','-preset','superfast','-crf','26']),
       '-maxrate',rate+'k','-bufsize',rate*2+'k','-threads','2','-pix_fmt','yuv420p','-sc_threshold','0',
       '-force_key_frames','expr:gte(t,n_forced*4)','-flags','+cgop','-c:a','aac','-b:a','128k','-ac','2');
   }
-  args.push('-f','hls','-hls_time','4','-hls_playlist_type','vod','-hls_flags','temp_file+independent_segments',
+  args.push('-f','hls','-hls_time','4','-hls_playlist_type','event','-hls_list_size','0','-hls_flags','temp_file+independent_segments',
     '-hls_segment_type','fmp4','-hls_fmp4_init_filename','init.mp4',
     '-hls_segment_filename',path.join(directory,'part-%06d.m4s'),path.join(directory,'index.m3u8'));
-  await run('ffmpeg',args,job);
+  let done=false,busy=false;
+  const timer=setInterval(async()=>{
+    if(busy||job.cancelled)return;
+    busy=true;
+    try{
+      const text=await readFile(path.join(directory,'index.m3u8'),'utf8');
+      const through=[...text.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((v,m)=>v+Number(m[1]),0);
+      if(!done&&!job.cancelled&&through>=6&&(!variant.through||through-variant.through>=16)){
+        variant.through=through;notify();
+      }
+    }catch{}finally{busy=false;}
+  },500);
+  try{await run('ffmpeg',args,job);}finally{done=true;clearInterval(timer);}
   if(!job.cancelled&&!await completeVariant(directory))throw new Error('Incomplete HLS segments');
 }
 
@@ -100,19 +127,42 @@ export function prepareStreams(video,onChange=()=>{},quality=null) {
   if(job.active||job.inspected&&!job.variants.some(needsWork))return;
   job.active=true;
   const notify=()=>{if(!job.cancelled){job.revision++;job.onChange(describeStreams(video));}};
-  const process=async()=>{
+  // A long encode must not hide an existing cached movie or its tracks.
+  // Keep at most one probe and one encoder active at the same time.
+  if(!job.probe)job.probe=probes=probes.catch(()=>{}).then(async()=>{
     if(job.cancelled)return;
+    try{
+      await inspectStreams(job);
+      job.preview=!!await stat(path.join(job.directory,'preview.jpg')).catch(()=>null);
+    }catch{
+      job.status='failed';
+      job.error='Обработка видео недоступна. Попробуй воспроизвести исходный файл.';
+      job.variants=[];
+    }
+    job.inspected=true;
+    notify();
+  });
+  const transcode=async()=>{
+    await job.probe;
+    if(job.cancelled||!job.variants.length){job.active=false;return;}
+    job.error=null;
+    job.running=true;
     job.status='processing';
     notify();
     try {
-      if(!job.inspected)await inspectStreams(job);
       while(!job.cancelled) {
         const variant=job.variants.find(needsWork);
         if(!variant)break;
         variant.processing=true;
         notify();
         try {
-          await encodeVariant(job,variant);
+          const hardware=variant.id!=='source'&&process.platform==='darwin'&&
+            (process.env.TOGETHER_ENCODER==='videotoolbox'||(!process.env.TOGETHER_ENCODER&&variant.height>=720));
+          try{await encodeVariant(job,variant,notify,hardware);}
+          catch(error){
+            if(!hardware||job.cancelled||variant.through)throw error;
+            await encodeVariant(job,variant,notify,false);
+          }
           variant.ready=!job.cancelled;
         } catch {
           variant.failed=true;
@@ -120,23 +170,28 @@ export function prepareStreams(video,onChange=()=>{},quality=null) {
         variant.processing=false;
         notify();
       }
+      if(!job.cancelled&&job.variants.some(v=>v.ready)&&!job.preview){
+        job.preview=await makePreview(job).catch(()=>false);
+      }
       job.status=job.variants.some(variant=>variant.ready)?'ready':'failed';
       if(job.status==='failed')job.error='Не удалось подготовить HLS. Проверь версию FFmpeg.';
     } catch {
       job.status='failed';
       job.error='Обработка видео недоступна. Попробуй воспроизвести исходный файл.';
     } finally {
-      job.inspected=true;
+      job.running=false;
       job.active=false;
       notify();
     }
   };
-  job.task=chain=chain.catch(()=>{}).then(process);
+  job.task=chain=chain.catch(()=>{}).then(transcode).finally(()=>{
+    if(!job.cancelled&&job.inspected&&job.variants.some(needsWork))prepareStreams(job.video,job.onChange);
+  });
 }
 
 export async function streamAsset(video,quality,file) {
   const job=jobs.get(video.path);
-  const variant=job?.variants.find(item=>item.id===quality&&item.ready);
+  const variant=job?.variants.find(item=>item.id===quality&&(item.ready||item.through&&!item.failed));
   if(!variant||(file!=='index.m3u8'&&file!=='init.mp4'&&!segmentPattern.test(file)))return null;
   const filePath=path.join(job.directory,quality,file);
   const info=await stat(filePath).catch(()=>null);
@@ -149,11 +204,42 @@ export function authenticatedPlaylist(text,token) {
 }
 export async function cancelStreams(video) {
   const job=jobs.get(video.path);
-  if(!job)return;
+  if(!job){await rm(video.path+'.hls',{recursive:true,force:true});return;}
   job.cancelled=true;
   job.child?.kill('SIGTERM');
-  await job.task;
+  await (job.running?job.task:job.probe);
   jobs.delete(video.path);
   await rm(job.directory,{recursive:true,force:true});
 }
-export async function waitForStreams(){await chain;}
+export async function waitForStreams(){
+  let current;
+  do{current=chain;await current;}while(current!==chain);
+}
+
+// A small 10×10 contact sheet serves both the library cover and timeline.
+async function makePreview(job){
+  const file=path.join(job.directory,'preview.jpg');
+  if(await stat(file).catch(()=>null))return true;
+  if(!Number.isFinite(job.duration)||job.duration<=0)return false;
+  const filter='fps=100/'+job.duration+':start_time=0,scale=160:90:force_original_aspect_ratio=decrease,pad=160:90:(ow-iw)/2:(oh-ih)/2,tile=10x10';
+  await run('ffmpeg',['-nostdin','-loglevel','error','-y','-threads','1','-skip_frame','nokey',
+    '-i',job.video.path,'-map','0:'+job.videoTrack,'-vf',filter,'-frames:v','1','-q:v','5',file+'.tmp.jpg'],job);
+  await rename(file+'.tmp.jpg',file);
+  return true;
+}
+
+const captions=new Map();
+export async function getCaptions(video,index){
+  const job=jobs.get(video.path);
+  if(!job?.subtitles?.some(track=>track.index===index))return null;
+  const file=path.join(job.directory,'subtitle-'+index+'.vtt');
+  if(!captions.has(file))captions.set(file,(async()=>{
+    if(await stat(file).catch(()=>null))return;
+    await mkdir(job.directory,{recursive:true});
+    await run('ffmpeg',['-nostdin','-loglevel','error','-y','-i',video.path,'-map','0:'+index,
+      '-f','webvtt',file+'.tmp'],{});
+    await rename(file+'.tmp',file);
+  })().finally(()=>captions.delete(file)));
+  await captions.get(file);
+  return readFile(file);
+}

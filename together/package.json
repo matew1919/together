@@ -7,7 +7,8 @@
     "start": "node server.mjs",
     "share": "node share.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check server.mjs && node --check share.mjs && node --check public/app.js",
+    "check": "node --check server.mjs && node --check share.mjs && node --check playback.mjs && node --check video-streams.mjs && node --check video-library.mjs && node --check library-control.mjs && node --check public/app.js && node --check public/stage.js && node --check public/controls.js && node --check public/delivery.js && node --check public/library.js && node --check public/recovery.js",
+    "test:browser": "node test/browser.mjs",
     "stream:local": "node stream-local.mjs"
   },
   "engines": {

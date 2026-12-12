@@ -18,7 +18,7 @@ const data=path.resolve(process.env.DATA_DIR||fileURLToPath(new URL('.data',impo
 const port=Number(process.env.PORT||3000);
 const host='127.0.0.1';
 const key='tunnel_ed25519';
-let publicUrl=null,tunnel,retry,stopping=false;
+let publicUrl=null,tunnel,retry,stopping=false,attempt=0;
 const server=http.createServer();
 const listening=once(server,'listening');
 server.listen(port,host);
@@ -42,6 +42,7 @@ try {
 
 
 function connect() {
+  if(stopping||tunnel)return;
   const child=spawn('ssh',[
     '-T','-o','BatchMode=yes','-o','StrictHostKeyChecking=accept-new',
     '-o','UserKnownHostsFile=./ssh_known_hosts','-o','GlobalKnownHostsFile=none',
@@ -55,25 +56,30 @@ function connect() {
   const deadline=setTimeout(()=>child.kill(),25000);
   const lines=createInterface({input:child.stdout});
   async function check() {
-    let status=null,healthy=false;
+    let status=null,healthy=false,reason=null;
     try {
       const response=await fetch(candidate+'/api/time',{cache:'no-store',redirect:'error',signal:AbortSignal.timeout(7000)});
       status=response.status;
       healthy=response.ok&&Number.isFinite((await response.json()).now);
-    }catch{}
+    }catch(error){reason=error.cause?.code||error.name;}
     if(stopping||tunnel!==child)return;
     quotaLimited=status===429;
     if(healthy) {
-      failures=0;
+      failures=0;attempt=0;
       if(publicUrl!==candidate) {
         publicUrl=candidate;
         server.emit('diagnostic','tunnel_connected',{address:candidate});
         console.log('Публичный адрес → '+candidate+'\nСкопируй приглашение из комнаты.');
       }
     } else {
-      publicUrl=null;
-      server.emit('diagnostic','tunnel_health_failed',{address:candidate,status});
-      if(!quotaLimited&&++failures>=2){child.kill();return;}
+      server.emit('diagnostic','tunnel_health_failed',{address:candidate,status,reason});
+      if(quotaLimited){
+        if(publicUrl)console.warn('Сервис временно ограничил запросы. Повторю проверку через минуту.');
+        publicUrl=null;
+      }else if(++failures>=3){
+        publicUrl=null;
+        child.kill();return;
+      }
     }
     healthTimer=setTimeout(check,quotaLimited?60000:healthy?15000:3000);
   }
@@ -95,8 +101,9 @@ function connect() {
     server.emit('diagnostic','tunnel_closed',{address:candidate,code,signal,stopping});
     publicUrl=null;
     if(stopping)return;
-    console.warn('HTTPS-ссылка недоступна. Переподключаю туннель.');
-    retry=setTimeout(connect,quotaLimited?60000:10000);
+    const delay=quotaLimited?60000:Math.min(30000,1000*2**Math.min(5,attempt++));
+    console.warn('HTTPS-ссылка недоступна. Следующая попытка через '+delay/1000+' с.');
+    retry=setTimeout(connect,delay);
   });
 }
 

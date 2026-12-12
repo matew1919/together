@@ -34,3 +34,23 @@ test('кандидат ICE ждёт завершения установки уд
  await Promise.all([c.signal('a',{description:{type:'offer',sdp:'test'}}),c.signal('a',{candidate:{candidate:'test-candidate'}})]);
  assert.equal(p.pc.candidates.length,1);
 });
+
+test('запоздалое начало стрима не отменяет остановку, повторы получают подтверждение',async()=>{
+  const acks=[];
+  const c=client('z',(_, {signal})=>{if(signal.screenAck)acks.push(signal.screenAck);});
+  const peer=c.makePeer('a');
+  await c.signal('a',{screenActive:true,screenRevision:1});
+  assert.equal(peer.screenActive,true);
+  await c.signal('a',{screenActive:false,screenRevision:2});
+  await c.signal('a',{screenActive:false,screenRevision:2});
+  await c.signal('a',{screenActive:true,screenRevision:1});
+  await c.signal('a',{hello:true,screenActive:true});
+  assert.equal(peer.screenActive,false);
+  assert.deepEqual(acks,[1,2,2,1]);
+
+  peer.pendingScreen={screenActive:false,screenRevision:4};
+  await c.signal('a',{screenAck:3});
+  assert.equal(peer.pendingScreen.screenRevision,4);
+  await c.signal('a',{screenAck:4});
+  assert.equal(peer.pendingScreen,null);
+});
