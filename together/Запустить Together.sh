@@ -10,9 +10,9 @@ if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0
   printf '%s\n' 'Нужен Node.js версии 20 или новее.' >&2
   exit 1
 fi
-for dependency in ssh ssh-keygen ffmpeg ffprobe; do
+for dependency in ffmpeg ffprobe; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
-    printf 'Не найдена программа %s. Для Ubuntu установи openssh-client и ffmpeg.\n' "$dependency" >&2
+    printf 'Не найдена программа %s. Для Ubuntu установи ffmpeg.\n' "$dependency" >&2
     exit 1
   fi
 done

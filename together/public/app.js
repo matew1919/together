@@ -1450,7 +1450,7 @@ $('invite').onclick=async()=>{
   try{address=await fetch('/api/address',{signal:AbortSignal.timeout(5000)}).then(response=>response.json());}
   catch{toast('Не удалось получить ссылку');return;}
   if(session?.room!==roomId)return;
-  if(!address.url&&address.sharing){toast('Публичная ссылка пока недоступна. Проверь окно запуска.');return;}
+  if(!address.url&&address.sharing){toast(address.notice||'Публичная ссылка пока недоступна. Проверь окно запуска.');return;}
   const link=new URL('/',address.url||location.origin);
   link.searchParams.set('room',roomId);
   try {

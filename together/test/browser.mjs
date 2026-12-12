@@ -82,7 +82,8 @@ try{
   await guest.waitForSelector('#enable-play');
   await guest.evaluate(()=>{delete movie.play;});
   await guest.click('#enable-play');
-  await guest.waitForFunction(()=>movie.currentTime>1&&!movie.paused);
+  // play() can temporarily unpause the element while the permission click is still pending.
+  await guest.waitForFunction(()=>!unlocking&&room.playback.phase==='playing'&&movie.currentTime>1&&!movie.paused);
   assert(await guest.evaluate(()=>callView&&!autoplayBlocked));
   await guest.click('#movie-mode');
   console.log('autoplay recovery inside the call OK');

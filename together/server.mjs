@@ -55,7 +55,7 @@ function requireHost(room,member) {
   if(room.host!==member.id)throw new Fault(403,'Плеером управляет ведущий');
 }
 
-export async function createApp({publicOrigin=()=>process.env.PUBLIC_URL||null,sharing=false,server=http.createServer()}={}) {
+export async function createApp({publicOrigin=()=>process.env.PUBLIC_URL||null,sharing=false,shareNotice=()=>undefined,server=http.createServer()}={}) {
   const data=path.resolve(process.env.DATA_DIR||path.join(root,'.data'));
   const maxBytes=Number(process.env.MAX_VIDEO_GB||8)*1024**3;
   const library=await openVideoLibrary(data);
@@ -223,7 +223,7 @@ export async function createApp({publicOrigin=()=>process.env.PUBLIC_URL||null,s
       route=url.pathname;
       if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}` && req.headers.origin !== `https://${req.headers.host}` && req.headers.origin !== publicOrigin()) throw new Fault(403,'Чужой источник запроса');
       if(req.method==='GET'&&url.pathname==='/api/time')return json(res,200,{now:Date.now()});
-      if(req.method==='GET'&&url.pathname==='/api/address')return json(res,200,{url:publicOrigin(),sharing});
+      if(req.method==='GET'&&url.pathname==='/api/address')return json(res,200,{url:publicOrigin(),sharing,notice:shareNotice()});
       if (req.method === 'GET' && url.pathname === '/api/config') return json(res,200,{...await getIceConfig(data),maxBytes,maxMembers:8,localSourceOwner:libraryViewer(req).local});
       if (req.method === 'POST' && url.pathname === '/api/rooms') {
         if (rooms.size >= 100) throw new Fault(503,'Слишком много комнат');
@@ -552,10 +552,6 @@ export async function createApp({publicOrigin=()=>process.env.PUBLIC_URL||null,s
             if(!range || (!range[1]&&!range[2])) {res.writeHead(416,{'Content-Range':`bytes */${video.size}`});return res.end();}
             if(!range[1]) start=Math.max(0,video.size-Number(range[2]));
             else {start=Number(range[1]);if(range[2]) end=Math.min(end,Number(range[2]));}
-            // Keep each partial response below the public relay's body limit.
-            if(/^[a-z0-9-]+\.tunnl\.gg(?::\d+)?$/i.test(req.headers.host||'')) {
-              end=Math.min(end,start+16*1024**2-1);
-            }
             if(start>end||start>=video.size) {res.writeHead(416,{'Content-Range':`bytes */${video.size}`});return res.end();}
             headers['Content-Range']=`bytes ${start}-${end}/${video.size}`; status=206;
           }
