@@ -403,13 +403,31 @@ function startPlayback() {
     scheduleWatch();
   });
 }
-let lastDriftSeek,internalSeek;
+let lastDriftSeek,internalSeek,iphoneDrift;
+// Changing playbackRate can interrupt WebKit audio. Count sustained drift,
+// not bursts of canplay/seeked callbacks between the one-second checks.
+function iphoneNeedsSeek(error,rate,tick){
+  if(movie.paused||Math.abs(error)<=.4*rate){
+    iphoneDrift=null;
+    return false;
+  }
+  const direction=Math.sign(error);
+  if(!iphoneDrift||iphoneDrift.direction!==direction||tick-iphoneDrift.at>2200){
+    iphoneDrift={direction,at:tick,count:1};
+    return false;
+  }
+  if(tick-iphoneDrift.at<900)return false;
+  iphoneDrift.at=tick;
+  return ++iphoneDrift.count>=3;
+}
 function moveFilmClock(target){
   internalSeek={version,target};
   movie.currentTime=target;
 }
 function syncPlayback(force=false) {
   clearTimeout(startTimer);
+  if(force||!connected||sourceLoading||unlocking||autoplayBlocked||movie.seeking||movie.ended||movie.readyState<3)
+    iphoneDrift=null;
   if(!version||!room)return;
   if(room.video?.anime){animePlayer.sync();updateTime();return;}
   if(sourceLoading||movie.readyState===0||unlocking){updateTime();return;}
@@ -432,16 +450,18 @@ function syncPlayback(force=false) {
   let speed=rate;
   if(!playing||force){
     // Room commands and a new source still position the player immediately.
-    lastDriftSeek=null;
+    lastDriftSeek=iphoneDrift=null;
     if((force||!movie.seeking)&&drift>.12)moveFilmClock(target);
   }else if(!movie.seeking&&!movie.ended&&movie.readyState>=3){
     // Seeking flushes decoded frames. On a slow decoder the next tick would
     // measure that cost as new drift and trigger another seek every second.
     const tick=performance.now();
-    if(drift>1.25*rate&&(!lastDriftSeek||lastDriftSeek.version!==version||tick-lastDriftSeek.at>=6000)){
-      lastDriftSeek={version,at:tick};
+    const needsSeek=iphone?iphoneNeedsSeek(error,rate,tick):drift>1.25*rate;
+    if(needsSeek&&(!lastDriftSeek||lastDriftSeek.version!==version||tick-lastDriftSeek.at>=6000)){
+      iphoneDrift=null;
+      lastDriftSeek={version,sequence:room.playback.sequence,at:tick,target};
       moveFilmClock(target);
-    }else if(!movie.paused){
+    }else if(!iphone&&!movie.paused){
       const catchingUp=(movie.playbackRate-rate)*error>0;
       if(drift>(catchingUp ? .05 : .15)*rate)speed=rate*(error>0?1.04:.96);
     }
@@ -1090,6 +1110,15 @@ async function shareWatchPosition() {
   if(!session||!version||!connected)return;
   // Do not race a real pause command with an automatic buffering report.
   if(heldPlayback?.sequence===room.playback.sequence)return;
+  // Give a buffered iPhone correction a moment to decode without reporting
+  // a room-wide stall. Never defer a pause, an empty buffer or a new command.
+  if(iphone&&lastDriftSeek?.version===version&&lastDriftSeek.sequence===room.playback.sequence&&
+      performance.now()-lastDriftSeek.at<700&&(movie.seeking||movie.readyState<3)&&
+      !movie.paused&&!movie.ended&&!movie.error&&!sourceLoading&&!sourceFailed&&!autoplayBlocked&&
+      bufferedAhead(movie,lastDriftSeek.target)>=(room.playback.rate||1)){
+    scheduleWatch();
+    return;
+  }
   if(changingView()&&!room.video.anime&&!autoplayBlocked&&!sourceFailed&&!sourceLoading&&
       !movie.ended&&(movie.paused||movie.seeking||movie.readyState<3)){
     scheduleWatch();

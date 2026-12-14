@@ -175,6 +175,24 @@ try{
     const togetherPaused=()=>Promise.all([phone,hostPage].map(p=>p.waitForFunction(()=>movie.paused&&room.playback.phase==='paused')));
     await phone.evaluate(()=>{movie.play().catch(()=>{});});
     await togetherPlaying();
+    // Put the guest ahead in the buffered range. Only its local clock should
+    // move back, without changing speed or sending the other two into buffering.
+    await phone.waitForFunction(()=>serverNow()-room.playback.at>2000&&bufferedAhead(movie)>4);
+    const sequence=await hostPage.evaluate(()=>room.playback.sequence);
+    await phone.evaluate(()=>{
+      window.driftProbe={rates:[],seeks:0,events:new AbortController()};
+      const {signal}=driftProbe.events;
+      movie.addEventListener('ratechange',()=>driftProbe.rates.push(movie.playbackRate),{signal});
+      movie.addEventListener('seeking',()=>driftProbe.seeks++,{signal});
+      movie.currentTime=targetPosition()+.65;
+    });
+    await phone.waitForFunction(()=>driftProbe.seeks>=2&&!movie.seeking&&Math.abs(movie.currentTime-targetPosition())<.2);
+    assert.deepEqual(await phone.evaluate(()=>{
+      driftProbe.events.abort();
+      return [driftProbe.rates,driftProbe.seeks,movie.playbackRate];
+    }),[[],2,1]);
+    assert.equal(await hostPage.evaluate(()=>room.playback.sequence),sequence);
+    console.log('iPhone drift corrected locally with no speed changes or group pause OK');
     const exitPlayer=()=>phone.evaluate(()=>{
       movie.webkitSetPresentationMode('inline');
       movie.dispatchEvent(new Event('webkitendfullscreen'));
