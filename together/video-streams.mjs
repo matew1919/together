@@ -3,21 +3,23 @@ import {mkdir,readFile,rm,stat,rename} from 'node:fs/promises';
 import path from 'node:path';
 
 const jobs=new Map();
-let chain=Promise.resolve(),probes=Promise.resolve();
+let active,probes=Promise.resolve();
+const pending=new Set();
 const segmentPattern=/^part-\d{6,}\.m4s$/;
 const bitrates={360:650,480:1300,720:2800,1080:5000};
 
 function run(command,args,job) {
   return new Promise((resolve,reject)=>{
+    if(job.cancelled||job.interrupted&&command!=='ffprobe')return reject(new Error('Stopped'));
     const linux=process.platform==='linux';
     const child=spawn(linux?'nice':command,linux?['-n','15',command,...args]:args,{stdio:['ignore','pipe','pipe']});
-    job.child=child;
+    job.children?.add(child);
     let output='',errors='';
     child.stdout.on('data',chunk=>{if(output.length<100000)output+=chunk;});
     child.stderr.on('data',chunk=>{errors=(errors+chunk).slice(-2000);});
     child.once('error',reject);
     child.once('close',code=>{
-      if(job.child===child)job.child=null;
+      job.children?.delete(child);
       if(code===0)resolve(output);
       else reject(new Error(errors||'Video processing failed'));
     });
@@ -65,6 +67,8 @@ async function inspectStreams(job) {
   if(!heights.length)heights.push(Math.max(2,Math.floor(height/2)*2));
   job.variants=heights.map(value=>({id:String(value),height:value,bandwidth:((bitrates[value]||900)+160)*1000,ready:false,failed:false}));
   job.requests.add(job.variants[0].id);
+  // The two aligned encodes let each player adapt without sharing a bitrate.
+  if(height>=720)job.requests.add('720');
   const base=[...job.variants];
   for(let audio=1;audio<job.audio.length;audio++){
     for(const v of base)job.variants.push({...v,id:v.id+'-a'+audio,audio});
@@ -106,7 +110,7 @@ async function encodeVariant(job,variant,notify,hardware) {
     try{
       const text=await readFile(path.join(directory,'index.m3u8'),'utf8');
       const through=[...text.matchAll(/#EXTINF:([0-9.]+)/g)].reduce((v,m)=>v+Number(m[1]),0);
-      if(!done&&!job.cancelled&&through>=6&&(!variant.through||through-variant.through>=16)){
+      if(!done&&!job.cancelled&&!job.interrupted&&through>=6&&(!variant.through||through-variant.through>=16)){
         variant.through=through;notify();
       }
     }catch{}finally{busy=false;}
@@ -115,78 +119,112 @@ async function encodeVariant(job,variant,notify,hardware) {
   if(!job.cancelled&&!await completeVariant(directory))throw new Error('Incomplete HLS segments');
 }
 
-export function prepareStreams(video,onChange=()=>{},quality=null) {
+function needsWork(job,v){
+  return job.requests.has(v.id)&&!v.ready&&!v.failed;
+}
+
+// Leave completed tracks intact. A stopped FFmpeg must never finalize a truncated
+// EVENT playlist as a complete movie. Only restart the unfinished tracks.
+function interrupt(job){
+  job.interrupted=true;
+  // A probe is shared by subsequent selections. Interrupting it would mark
+  // a valid video as failed for the rest of the server session.
+  if(!job.inspected&&!job.cancelled)return;
+  for(const child of job.children)child.kill('SIGKILL');
+}
+
+export function scheduleStreams(){
+  let next;
+  for(const job of pending){
+    if(job.cancelled||!job.priority()){pending.delete(job);continue;}
+    if(!next||job.priority()>next.priority())next=job;
+  }
+  if(active){
+    if(!active.priority()||next&&next.priority()>active.priority())interrupt(active);
+    return;
+  }
+  if(!next)return;
+  pending.delete(next);
+  active=next;
+  next.interrupted=false;
+  next.task=transcode(next).finally(()=>{
+    active=null;
+    if(!next.cancelled&&next.priority()&&
+      (next.interrupted||next.variants.some(v=>needsWork(next,v))))pending.add(next);
+    scheduleStreams();
+  });
+}
+
+export function prepareStreams(video,onChange=()=>{},quality=null,priority=()=>2) {
   let job=jobs.get(video.path);
   if(!job) {
-    job={video,directory:video.path+'.hls',status:'queued',revision:0,variants:[],requests:new Set()};
+    job={video,directory:video.path+'.hls',status:'queued',revision:0,variants:[],requests:new Set(),children:new Set()};
     jobs.set(video.path,job);
   }
+  job.priority=priority;
   job.onChange=onChange;
   if(quality)job.requests.add(String(quality));
-  const needsWork=variant=>job.requests.has(variant.id)&&!variant.ready&&!variant.failed;
-  if(job.active||job.inspected&&!job.variants.some(needsWork))return;
-  job.active=true;
-  const notify=()=>{if(!job.cancelled){job.revision++;job.onChange(describeStreams(video));}};
-  // A long encode must not hide an existing cached movie or its tracks.
-  // Keep at most one probe and one encoder active at the same time.
-  if(!job.probe)job.probe=probes=probes.catch(()=>{}).then(async()=>{
-    if(job.cancelled)return;
-    try{
-      await inspectStreams(job);
-      job.preview=!!await stat(path.join(job.directory,'preview.jpg')).catch(()=>null);
-    }catch{
-      job.status='failed';
-      job.error='Обработка видео недоступна. Попробуй воспроизвести исходный файл.';
-      job.variants=[];
-    }
-    job.inspected=true;
-    notify();
-  });
-  const transcode=async()=>{
-    await job.probe;
-    if(job.cancelled||!job.variants.length){job.active=false;return;}
-    job.error=null;
-    job.running=true;
-    job.status='processing';
-    notify();
-    try {
-      while(!job.cancelled) {
-        const variant=job.variants.find(needsWork);
-        if(!variant)break;
-        variant.processing=true;
-        notify();
-        try {
-          const hardware=variant.id!=='source'&&process.platform==='darwin'&&
-            (process.env.TOGETHER_ENCODER==='videotoolbox'||(!process.env.TOGETHER_ENCODER&&variant.height>=720));
-          try{await encodeVariant(job,variant,notify,hardware);}
-          catch(error){
-            if(!hardware||job.cancelled||variant.through)throw error;
-            await encodeVariant(job,variant,notify,false);
-          }
-          variant.ready=!job.cancelled;
-        } catch {
-          variant.failed=true;
-        }
-        variant.processing=false;
-        notify();
+  if(!job.probe){
+    job.notify=()=>{if(!job.cancelled){job.revision++;job.onChange(describeStreams(video));}};
+    job.probe=probes=probes.catch(()=>{}).then(async()=>{
+      if(job.cancelled)return;
+      try{
+        await inspectStreams(job);
+        job.preview=!!await stat(path.join(job.directory,'preview.jpg')).catch(()=>null);
+      }catch{
+        job.status='failed';
+        job.error='Обработка видео недоступна. Попробуй воспроизвести исходный файл.';
+        job.variants=[];
       }
-      if(!job.cancelled&&job.variants.some(v=>v.ready)&&!job.preview){
-        job.preview=await makePreview(job).catch(()=>false);
-      }
-      job.status=job.variants.some(variant=>variant.ready)?'ready':'failed';
-      if(job.status==='failed')job.error='Не удалось подготовить HLS. Проверь версию FFmpeg.';
-    } catch {
-      job.status='failed';
-      job.error='Обработка видео недоступна. Попробуй воспроизвести исходный файл.';
-    } finally {
-      job.running=false;
-      job.active=false;
-      notify();
+      job.inspected=true;
+      job.notify();
+    });
+  }
+  if(job!==active&&(!job.inspected||job.variants.some(v=>needsWork(job,v))))pending.add(job);
+  scheduleStreams();
+}
+
+async function encode(job,variant){
+  variant.processing=true;
+  job.notify();
+  try{
+    const hardware=variant.id!=='source'&&process.platform==='darwin'&&
+      (process.env.TOGETHER_ENCODER==='videotoolbox'||(!process.env.TOGETHER_ENCODER&&variant.height>=720));
+    try{await encodeVariant(job,variant,job.notify,hardware);}
+    catch(error){
+      if(!hardware||job.cancelled||job.interrupted||variant.through)throw error;
+      await encodeVariant(job,variant,job.notify,false);
     }
-  };
-  job.task=chain=chain.catch(()=>{}).then(transcode).finally(()=>{
-    if(!job.cancelled&&job.inspected&&job.variants.some(needsWork))prepareStreams(job.video,job.onChange);
-  });
+    variant.ready=!job.cancelled&&!job.interrupted;
+  }catch{
+    variant.failed=!job.cancelled&&!job.interrupted;
+  }finally{
+    variant.processing=false;
+    if(!variant.ready)variant.through=0;
+    job.notify();
+  }
+}
+
+async function transcode(job){
+  await job.probe;
+  if(job.cancelled||job.interrupted||!job.variants.length)return;
+  job.error=null;
+  job.status='processing';
+  job.notify();
+  // One foreground film. Prepare the small stream immediately, in parallel
+  // with the 720p track and the lossless copy (which needs no encoder).
+  const startup=job.variants.filter(v=>needsWork(job,v)&&['360','720','source'].includes(v.id));
+  await Promise.all(startup.map(v=>encode(job,v)));
+  while(!job.cancelled&&!job.interrupted){
+    const variant=job.variants.find(v=>needsWork(job,v));
+    if(!variant)break;
+    await encode(job,variant);
+  }
+  if(!job.cancelled&&!job.interrupted&&job.variants.some(v=>v.ready)&&!job.preview)
+    job.preview=await makePreview(job).catch(()=>false);
+  job.status=job.interrupted?'queued':job.variants.some(v=>v.ready)?'ready':'failed';
+  if(job.status==='failed')job.error='Не удалось подготовить HLS. Проверь версию FFmpeg.';
+  job.notify();
 }
 
 export async function streamAsset(video,quality,file) {
@@ -206,14 +244,14 @@ export async function cancelStreams(video) {
   const job=jobs.get(video.path);
   if(!job){await rm(video.path+'.hls',{recursive:true,force:true});return;}
   job.cancelled=true;
-  job.child?.kill('SIGTERM');
-  await (job.running?job.task:job.probe);
+  pending.delete(job);
+  interrupt(job);
+  await Promise.all([job.task,job.probe]);
   jobs.delete(video.path);
   await rm(job.directory,{recursive:true,force:true});
 }
 export async function waitForStreams(){
-  let current;
-  do{current=chain;await current;}while(current!==chain);
+  do{await Promise.all([probes,active?.task]);}while(active);
 }
 
 // A small 10×10 contact sheet serves both the library cover and timeline.

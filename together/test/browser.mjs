@@ -33,6 +33,7 @@ try{
     page.on('pageerror',error=>{errors.push(error.message);console.error(name,error.stack?.split('\n').slice(0,3).join(' ').replace(/\?token=\S+/g,''));});
     await page.route('**/api/config',route=>route.fulfill({json:{iceServers:[],localSourceOwner:name==='Матвей',maxMembers:8,maxBytes:1024**3}}));
     await page.addInitScript(()=>{
+      if(!navigator.mediaDevices)return;
       navigator.mediaDevices.getDisplayMedia=async()=>navigator.mediaDevices.getUserMedia({video:true,audio:false});
     });
     return page;
@@ -58,6 +59,14 @@ try{
   await host.waitForFunction(()=>bufferedAhead(movie)>6);
   await guest.keyboard.press('KeyC');
   await guest.waitForFunction(()=>document.querySelectorAll('.float-tile video:not([hidden])').length===2);
+  // A parked pointer over a pressed button must not leave the toolbar over the film.
+  await guest.hover('#show-cameras');
+  await guest.waitForFunction(()=>getComputedStyle(document.querySelector('.stage-tools')).opacity==='0',null,{timeout:5000});
+  assert.equal(await guest.locator('.stage-tools').evaluate(el=>getComputedStyle(el).pointerEvents),'none');
+  assert(await guest.isVisible('#floating-cameras'));
+  await guest.mouse.move(350,380);
+  await guest.waitForFunction(()=>getComputedStyle(document.querySelector('.stage-tools')).opacity==='1');
+  console.log('Idle toolbar fades completely, cameras stay visible and mouse movement restores controls OK');
   await guest.click('.float-tile');
   await guest.waitForSelector('.float-tile[aria-pressed=true]');
   const grip=guest.locator('#float-grip');
@@ -72,29 +81,92 @@ try{
   await guest.waitForFunction(()=>fullscreen()&&document.getElementById('player').contains(document.getElementById('floating-cameras')));
   await guest.click('#fullscreen');
   await guest.waitForFunction(()=>!fullscreen());
+  // An out-of-order waiting event must not hold a room with decoded frames.
+  await guest.waitForFunction(()=>movie.readyState>=3&&bufferedAhead(movie)>5);
+  await guest.evaluate(()=>movie.dispatchEvent(new Event('waiting')));
   // The permission prompt must remain reachable while the cinema is hidden.
   await guest.click('#call-mode');
   await guest.evaluate(()=>{
     movie.play=()=>Promise.reject(new DOMException('Autoplay disabled','NotAllowedError'));
   });
   await host.click('#play');
-  await guest.waitForFunction(()=>callView&&autoplayBlocked&&room.playback.phase==='buffering');
+  await guest.waitForFunction(()=>callView&&autoplayBlocked&&room.playback.phase==='playing');
+  const unblockedSequence=await host.evaluate(()=>room.playback.sequence);
+  await host.waitForFunction(()=>movie.currentTime>2.2&&!movie.paused);
+  assert.equal(await host.evaluate(()=>room.playback.sequence),unblockedSequence);
   await guest.waitForSelector('#enable-play');
   await guest.evaluate(()=>{delete movie.play;});
   await guest.click('#enable-play');
   // play() can temporarily unpause the element while the permission click is still pending.
-  await guest.waitForFunction(()=>!unlocking&&room.playback.phase==='playing'&&movie.currentTime>1&&!movie.paused);
+  await guest.waitForFunction(()=>!unlocking&&!movie.seeking&&room.playback.phase==='playing'&&movie.currentTime>1&&!movie.paused&&Math.abs(movie.currentTime-targetPosition())<.2);
   assert(await guest.evaluate(()=>callView&&!autoplayBlocked));
   await guest.click('#movie-mode');
+  assert.equal(await host.evaluate(()=>room.playback.sequence),unblockedSequence);
   console.log('autoplay recovery inside the call OK');
+  // A transient clock offset must not flush the guest's buffered HLS frames.
+  await guest.evaluate(()=>{
+    window.driftSeeks=0;
+    window.countSeek=()=>window.driftSeeks++;
+    movie.addEventListener('seeking',window.countSeek);
+    clockOffset+=420;
+    syncPlayback();
+  });
+  await guest.waitForFunction(()=>movie.playbackRate>1);
+  await guest.waitForFunction(()=>movie.playbackRate===1&&!movie.paused&&Math.abs(movie.currentTime-targetPosition())<.1);
+  assert.equal(await guest.evaluate(()=>{
+    movie.removeEventListener('seeking',window.countSeek);
+    clockOffset-=420;
+    return window.driftSeeks;
+  }),0);
+  console.log('guest clock corrected without seeking OK');
+  // Space must control the room even if clicking fullscreen left a button focused.
+  await guest.click('#fullscreen');
+  await guest.waitForFunction(()=>fullscreen());
+  await guest.keyboard.down('Space');
+  await guest.keyboard.down('Space'); // auto-repeat must not start playback again
+  await guest.keyboard.up('Space');
+  await guest.waitForFunction(()=>!fullscreen()||room.playback.phase==='paused');
+  assert(await guest.evaluate(()=>fullscreen()),'Space after click must keep fullscreen');
+  await host.waitForFunction(()=>movie.paused&&room.playback.phase==='paused');
+  const sequence=await guest.evaluate(()=>room.playback.sequence);
+  await guest.keyboard.press('ArrowRight');
+  await guest.keyboard.press('ArrowDown');
+  assert.equal(await guest.evaluate(()=>movie.volume),.95);
+  await guest.keyboard.press('ArrowUp');
+  assert.equal(await guest.evaluate(()=>movie.volume),1);
+  await guest.keyboard.press('KeyF');
+  await guest.waitForFunction(()=>!fullscreen());
+  await guest.focus('#chat-input');
+  await guest.keyboard.type('f k m c');
+  assert.equal(await guest.inputValue('#chat-input'),'f k m c');
+  await guest.fill('#chat-input','');
+  assert(await guest.evaluate(()=>!fullscreen()&&!media.getAudioTracks().some(t=>t.enabled)));
+  assert.equal(await guest.evaluate(()=>room.playback.sequence),sequence);
+  await guest.focus('#volume');
+  await guest.keyboard.press('KeyF');
+  await guest.waitForFunction(()=>fullscreen());
+  await guest.keyboard.press('KeyK');
+  await guest.waitForFunction(()=>room.playback.phase==='playing'&&!movie.paused);
+  await guest.keyboard.press('KeyF');
+  await guest.waitForFunction(()=>!fullscreen());
+  console.log('Fullscreen click, guest pause, repeat, volume, chat and keyboard resume OK');
   await host.selectOption('#rate','1.25');
   await guest.waitForFunction(()=>movie.playbackRate===1.25&&!movie.paused);
   await host.evaluate(()=>seekTo(23));
   await guest.waitForFunction(()=>movie.currentTime>22&&!movie.paused);
+  await host.focus('#seek');
   await host.keyboard.press('ArrowLeft');
   await guest.waitForFunction(()=>movie.currentTime>12&&movie.currentTime<19&&!movie.paused);
   console.log('play, speed, seek and cameras OK');
   await host.click('#play');await guest.waitForFunction(()=>movie.paused&&room.playback.phase==='paused');
+  await host.waitForFunction(()=>room.playback.phase==='paused'&&!pendingSeek);
+  const paused=await guest.evaluate(()=>room.playback);
+  await host.keyboard.press('ArrowRight');
+  await guest.waitForFunction(seq=>room.playback.sequence>seq,paused.sequence);
+  assert.equal(await guest.evaluate(()=>room.playback.position),paused.position+10);
+  await host.keyboard.press('ArrowLeft');
+  await guest.waitForFunction(seq=>room.playback.sequence>seq,paused.sequence+1);
+  assert.ok(Math.abs(await guest.evaluate(()=>room.playback.position)-paused.position)<.001);
   await guest.selectOption('#quality','360');
   await guest.waitForFunction(()=>actualQuality()==='360'&&bufferedAhead(movie)>3&&movie.currentTime>10);
   await guest.selectOption('#soundtrack','1');
@@ -110,6 +182,7 @@ try{
   const cacheCount=await guest.evaluate(()=>delivery.disk);
   await guest.selectOption('#soundtrack','0');
   await guest.waitForFunction(before=>delivery.disk>before&&movie.currentTime>10,cacheCount);
+  await guest.hover('#movie');
   await guest.click('#stage-chat');await guest.fill('#chat-input','Привет');await guest.press('#chat-input','Enter');
   await host.getByText('Привет',{exact:true}).waitFor();
   await guest.click('#close-chat');
@@ -168,7 +241,7 @@ try{
   await host.waitForFunction(()=>room.playback.phase==='buffering');
   await guest.waitForFunction(()=>reconnectAttempt>=2);
   if(process.env.SHOTS)await host.screenshot({path:path.join(process.env.SHOTS,'waiting.png'),animations:'disabled'});
-  await host.waitForFunction(()=>room.members.some(m=>!m.online&&!m.present)&&!movie.paused,null,{timeout:30000});
+  await host.waitForFunction(()=>room.members.length===1&&!movie.paused,null,{timeout:30000});
   assert(await guest.evaluate(()=>reconnectAttempt>=5));
   console.log('20s disconnected guest grace and automatic resume OK');
   await guest.context().setOffline(false);
@@ -253,6 +326,9 @@ try{
   await guest.waitForFunction(()=>actualQuality()!=='480'&&!movie.paused&&movie.currentTime>8,null,{timeout:30000});
   await host.waitForFunction(()=>room.video?.name==='demo.mp4'&&!movie.paused&&movie.currentTime>8);
   console.log('missing fragment fallback and synchronized playback OK');
+  await guest.goto('about:blank');
+  await host.waitForFunction(()=>room.members.length===1&&cards.size===1&&!peers.size,null,{timeout:5500});
+  console.log('departed tab disappears without a stale card OK');
   assert.deepEqual(errors,[]);
 } catch(error) {
   for(const {page} of clients){

@@ -1,4 +1,7 @@
 import http from 'node:http';
+import {spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {once} from 'node:events';
 import {readFile} from 'node:fs/promises';
@@ -7,6 +10,31 @@ import {stripVTControlCharacters} from 'node:util';
 
 const label=/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const zones=['a.2na.am','a.tuna.free','ru.tuna.am','nl.tuna.am'];
+
+// The only consumer of this one-time URL is our own Tuna process.
+export async function directTuna(iface='en0'){
+  const file=fileURLToPath(new URL('./macos/tuna-direct.py',import.meta.url));
+  const child=spawn('/usr/bin/python3',['-I','-B','-X','utf8',file,iface],{
+    env:{PATH:'/usr/bin:/bin'},stdio:['pipe','pipe','inherit']
+  });
+  const lines=createInterface({input:child.stdout});
+  const timer=setTimeout(()=>child.kill(),5000);
+  try{
+    const url=await new Promise((resolve,reject)=>{
+      lines.once('line',resolve);
+      child.once('error',reject);
+      child.once('exit',()=>reject(new Error('Tuna direct unavailable')));
+    });
+    if(!/^socks5:\/\/together:[a-f0-9]{48}@127\.0\.0\.1:\d+$/.test(url))throw new Error('Invalid connector');
+    return {url,child,close:()=>child.stdin.end()};
+  }catch(error){
+    child.kill();
+    throw error;
+  }finally{
+    lines.close();
+    clearTimeout(timer);
+  }
+}
 
 export async function tunaOptions(data,port,env=process.env){
   let name=env.TUNA_SUBDOMAIN;

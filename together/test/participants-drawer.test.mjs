@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 const source=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const functions=source.slice(source.indexOf('function setParticipantsOpen('),source.indexOf('function closeScreenFullscreen('));
-const viewFunctions=source.slice(source.indexOf('function setCallView('),source.indexOf('function addFocusButton('));
+const viewFunctions=source.slice(source.indexOf('function updateCinema('),source.indexOf('smallPlayer.addEventListener('))+
+  source.slice(source.indexOf('function setCallView('),source.indexOf('function addFocusButton('));
 const fullscreenFunction=source.slice(source.indexOf('function fullscreenChanged('),source.indexOf("$('fullscreen').onclick"));
 function setup() {
   const nodes=new Map();
@@ -17,7 +18,7 @@ function setup() {
   }
   let fullscreen=false;
   const context={
-    participantsOpen:false,callView:false,session:{id:'self'},
+    participantsOpen:false,callView:false,session:{id:'self'},beginViewChange(){},smallPlayer:{matches:false},version:"film",
     room:{members:[{id:'self'},{id:'friend'}]},
     $:id=>nodes.get(id),fullscreen:()=>fullscreen,showFullscreenControls(){},
     renderCallLayout(){context.refreshParticipantDrawer();}

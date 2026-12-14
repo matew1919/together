@@ -2,10 +2,12 @@
 // One reconnect loop per tab. A failed HEAD may be an intermediate proxy,
 // not proof that the room has expired.
 let reconnectAttempt=0, probing=false, reconnectGeneration=0;
-const pageIdentity=crypto.getRandomValues(new Uint32Array(3)).join('-');
+const newPageId=()=>crypto.getRandomValues(new Uint32Array(3)).join('-');
+let pageIdentity=newPageId();
 
 function connectionStatus(text,offline=false) {
   $('connection').textContent=text;
+  $('connection').disabled=!session;
   $('network-notice').hidden=!offline;
   $('network-notice').querySelector('span').textContent=text;
   document.body.classList.toggle('reconnecting',offline);
@@ -27,6 +29,7 @@ function reconnect(reason) {
   connected=false;
   clearTimeout(startTimer);
   movie.pause();
+  if(room?.video?.anime)animePlayer.hold();
   access();
   renderHostSelector();
   const delay=Math.min(8000,500*2**Math.min(4,reconnectAttempt++));
@@ -39,9 +42,10 @@ function reconnect(reason) {
     try {
       const response=await fetch(mediaUrl('session'),{method:'HEAD',cache:'no-store',signal:AbortSignal.timeout(4500)});
       if(session!==current||generation!==reconnectGeneration)return;
+      if(response.status===410&&response.headers.get('X-Together')==='1')return removedFromRoom();
       if(response.status===401&&response.headers.get('X-Together')==='1'){
-        const name=room?.members.find(m=>m.id===current.id)?.name||$('name').value;
-        const result=await api(endpoint('join'),{name},false);
+        const {name,avatar,pony}=current;
+        const result=await api(endpoint('join'),{name,avatar,pony},false);
         if(session!==current||generation!==reconnectGeneration)return;
         for(const peer of peers.values())peer.pc.close();
         peers.clear();
@@ -53,7 +57,7 @@ function reconnect(reason) {
           else removeTile(tile);
         }
         session=result;
-        rememberSession(result,name);
+        rememberProfile(result,null);
         version=undefined; // fresh media URLs for the renewed token
       }else if(response.status!==204){
         if(response.status===404&&response.headers.get('X-Together')==='1'){
@@ -92,7 +96,7 @@ function repairCalls(){
     }
     peer.lostAt??=Date.now();
     const elapsed=Date.now()-peer.lostAt;
-    if(!peer.ready||elapsed>4000)command('signal',{to:id,signal:{hello:true,screenActive:!!displayCapture,canShare:!!config.localSourceOwner}}).catch(()=>{});
+    if(!peer.ready||elapsed>4000)command('signal',{to:id,signal:{hello:true,...outgoingMedia(),canShare:!!config.localSourceOwner}}).catch(()=>{});
     if(!peer.initiator){
       // With a one-way failure the caller can still report 'connected'.
       if(elapsed>=20000){
@@ -134,11 +138,12 @@ function scheduleJoinRetry(){
     if(!session&&requestedRoom===expected&&!joining)enter({preventDefault(){}});
   },seconds*1000);
 }
-function savedReturn(roomId,name){
+function savedReturn(roomId,profile){
   try{
     const saved=JSON.parse(localStorage.getItem('together-return:'+roomId));
+    const previous=saved?.preferred||saved;
     if(saved?.until<=Date.now())clearReturn(roomId);
-    else if(saved?.name===name)return saved;
+    else if(previous?.name===profile.name&&(!profile.avatar||previous.avatar===profile.avatar))return saved;
   }catch{}
   return null;
 }
@@ -151,5 +156,14 @@ function saveReturn(){
 function clearReturn(roomId){
   try{localStorage.removeItem('together-return:'+roomId);}catch{}
 }
-window.addEventListener('pagehide',saveReturn);
-window.addEventListener('pageshow',event=>{if(event.persisted&&session)resumeConnection();});
+window.addEventListener('pagehide',event=>{
+  saveReturn();
+  if(!session)return;
+  events?.close();
+  navigator.sendBeacon?.(mediaUrl('depart'),JSON.stringify({page:pageIdentity}));
+});
+window.addEventListener('pageshow',event=>{
+  if(!event.persisted||!session)return;
+  pageIdentity=newPageId();
+  resumeConnection();
+});

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Together · Aksor",
+  "version": "1.0.0",
+  "description": "Передаёт размер буфера в комнату Together и синхронизирует скорость видео.",
+  "content_scripts": [{
+    "matches": ["https://player.aksor.tv/video/*"],
+    "all_frames": true,
+    "js": ["buffer.js"]
+  }]
+}

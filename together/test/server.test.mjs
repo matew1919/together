@@ -42,6 +42,14 @@ test('комната, доступы, события, видео и переда
     const missed=await request(prefix+'/watch',report,friend);
     assert.equal(missed.data.playback.sequence,played.sequence);
     assert.equal(missed.data.playback.position,12);
+    // A real pause must win a race against the automatic buffering -> playing transition.
+    const pauseDuringLoad={action:'pause',version:v,sequence:buffering.sequence};
+    const paused=(await request(prefix+'/playback',pauseDuringLoad,friend)).data;
+    assert.equal(paused.phase,'paused');
+    assert.equal((await request(prefix+'/watch',report,friend)).data.playback.phase,'paused');
+    const restarted=(await request(prefix+'/playback',{action:'play',version:v},owner)).data;
+    assert.equal(restarted.phase,'buffering');
+    assert.equal((await request(prefix+'/playback',pauseDuringLoad,friend)).data.sequence,restarted.sequence);
     await request(prefix+'/clientevent',{reason:'watch_502'},friend);
     assert.equal((await request(prefix+'/playback',{position:1,paused:true,version:'stale'},owner)).status,409);
     await request(prefix+'/chat',{text:'<script>test</script>'},friend);const message=await next('chat');assert.equal(message.text,'<script>test</script>');assert.equal(message.name,'Друг');

@@ -3,19 +3,44 @@
 // enter a data channel or a persistent cache key.
 const delivery={direct:0,http:0,disk:0,pending:new Map(),next:1};
 const cacheName='together-fragments-v1';
-const fragmentPattern=/^(source|\d{1,4}(?:-a\d{1,2})?)\/(part-\d{6,9}\.m4s|init\.mp4)$/;
+const fragmentPattern=/^(source|\d{1,4}(?:-a\d{1,2})?)\/(part-\d{6,9}\.(?:m4s|ts)|init\.mp4)$/;
 const chunkBytes=16384-4,maxFragment=12*1024*1024;
-let cacheJob,preloadJob,preloadKey,cacheWrites=0,cacheGeneration=0;
+let cacheJob,preloadJob,preloadPlan,cacheWrites=0,cacheGeneration=0;
+const foreground=new Set(),cacheSizes=new Map();
+// No browser persistence for expiring YouTube downloads. Retain these blobs
+// across seeks in the same source, and release them on a source change.
+const sessionParts=new Map();
+let sessionBytes=0;
+function forgetPart(url){
+  if(sessionParts.has(url)){
+    sessionBytes-=sessionParts.get(url).size;
+    sessionParts.delete(url);
+  }
+}
+function keepPart(url,blob,limit){
+  forgetPart(url);
+  if(blob.size>limit)throw Error('fragment too large');
+  while(sessionBytes+blob.size>limit)forgetPart(sessionParts.keys().next().value);
+  sessionParts.set(url,blob);
+  sessionBytes+=blob.size;
+}
+function clearSessionParts(){
+  sessionParts.clear();sessionBytes=0;
+}
 let warmKey,warming,stalls=0,catalogPending=false;
-const sleepFor=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
 function diskCache(){
-  if(!window.caches||!$('disk-cache').checked)return;
+  if(room?.video?.temporary||!window.caches||!$('disk-cache').checked)return;
   return cacheJob??=caches.open(cacheName).catch(()=>null);
 }
 function cacheUrl(file,key=room?.video?.key){
   return location.origin+'/_together/'+key+'/'+file;
 }
 async function cacheRead(url){
+  const plan=preloadPlan;
+  if(plan?.pending?.url===url)await plan.pending.done.catch(()=>{});
+  const blob=sessionParts.get(url);
+  if(blob)return blob.arrayBuffer();
   const cache=await diskCache();
   return (await cache?.match(url))?.arrayBuffer();
 }
@@ -24,13 +49,20 @@ async function trimCache(cache) {
   if(trimming)return;
   trimming=true;
   try{
+    const generation=cacheGeneration;
     const entries=await cache.keys();
+    const keys=new Set(entries.map(entry=>entry.url));
+    for(const url of cacheSizes.keys())if(!keys.has(url))cacheSizes.delete(url);
     let used=0;
     const limit=Number($('cache-size').value)*1024**3;
     for(const entry of entries.reverse()){
-      const response=await cache.match(entry);
-      used+=Number(response?.headers.get('X-Bytes')||0);
-      if(used>limit)await cache.delete(entry);
+      if(generation!==cacheGeneration)return;
+      if(!cacheSizes.has(entry.url)){
+        const response=await cache.match(entry);
+        cacheSizes.set(entry.url,Number(response?.headers.get('X-Bytes')||0));
+      }
+      used+=cacheSizes.get(entry.url);
+      if(used>limit){await cache.delete(entry);cacheSizes.delete(entry.url);}
     }
   }finally{trimming=false;}
 }
@@ -39,7 +71,9 @@ async function cacheWrite(url,data){
   const cache=await diskCache();
   if(!cache||generation!==cacheGeneration||!data.byteLength)return;
   await cache.put(url,new Response(data,{headers:{'X-Bytes':String(data.byteLength)}}));
-  if(++cacheWrites%80===0)await trimCache(cache);
+  if(generation!==cacheGeneration)return;
+  cacheSizes.set(url,data.byteLength);
+  if(++cacheWrites%32===0)trimCache(cache).catch(()=>{});
 }
 
 function installDelivery(id,peer){
@@ -97,13 +131,29 @@ function installDelivery(id,peer){
   else peer.pc.ondatachannel=event=>bind(event.channel);
 }
 
+// Resume on the WebRTC low-water event, including in throttled background tabs.
+function waitForDrain(channel,signal){
+  return new Promise(resolve=>{
+    const timer=setTimeout(done,250);
+    function done(){
+      clearTimeout(timer);
+      channel.removeEventListener('bufferedamountlow',done);
+      signal.removeEventListener('abort',done);
+      resolve();
+    }
+    channel.addEventListener('bufferedamountlow',done);
+    signal.addEventListener('abort',done);
+    if(channel.bufferedAmount<=channel.bufferedAmountLowThreshold||signal.aborted)done();
+  });
+}
+
 async function sendFragment(channel,msg,signal){
   const response=await fetch(mediaUrl('hls/'+version+'/'+msg.get),{signal});
   const size=Number(response.headers.get('Content-Length'));
   if(!response.ok||!size||size>maxFragment){await response.body?.cancel();throw Error('fragment unavailable');}
   const data=new Uint8Array(await response.arrayBuffer());
   for(let start=0;start<data.length;start+=chunkBytes){
-    while(channel.bufferedAmount>192*1024&&channel.readyState==='open'&&!signal.aborted)await sleepFor(16);
+    while(channel.bufferedAmount>192*1024&&channel.readyState==='open'&&!signal.aborted)await waitForDrain(channel,signal);
     if(signal.aborted||msg.v!==version||channel.readyState!=='open')return;
     const part=data.subarray(start,start+chunkBytes);
     const packet=new Uint8Array(part.byteLength+4);
@@ -156,11 +206,18 @@ function fragmentLoader(){
       const file=path.split('/').slice(-2).join('/');
       const url=cacheUrl(file);
       const signal=this.abortController.signal;
+      foreground.add(this);
+      signal.addEventListener('abort',()=>foreground.delete(this),{once:true});
+      const original=callbacks;
+      callbacks={...original};
+      for(const event of ['onSuccess','onError','onTimeout','onAbort']){
+        callbacks[event]=(...args)=>{foreground.delete(this);original[event]?.(...args);};
+      }
       const fallback=()=>{
         if(signal.aborted)return;
         this.http.load(context,options,{...callbacks,onSuccess:(response,...args)=>{
           delivery.http++;
-          if(!signal.aborted&&fragmentPattern.test(file)&&response.data instanceof ArrayBuffer&&$('disk-cache').checked){
+          if(!signal.aborted&&!room?.video?.temporary&&fragmentPattern.test(file)&&response.data instanceof ArrayBuffer&&$('disk-cache').checked){
             cacheWrite(url,response.data.slice(0)).catch(()=>{});
           }
           callbacks.onSuccess(response,...args);
@@ -177,7 +234,7 @@ function fragmentLoader(){
           if(signal.aborted)return;
           if(!data)return fallback();
           delivery.direct++;
-          if($('disk-cache').checked)cacheWrite(url,data.slice(0)).catch(()=>{});
+          if(!room?.video?.temporary&&$('disk-cache').checked)cacheWrite(url,data.slice(0)).catch(()=>{});
         }
         const stats=this.stats;
         const end=performance.now();
@@ -196,76 +253,145 @@ function actualQuality(){
   const url=level?.url?.[0];
   return url?new URL(url,location.href).pathname.split('/').at(-2):currentStream?.startsWith('auto:')?currentStream.slice(5).split(',')[0]:currentStream;
 }
+function stopPreload(){
+  preloadJob?.abort();
+  preloadJob=null;preloadPlan=null;
+  $('preload-state').textContent='';
+}
 function stopDelivery(){
   warming?.abort();warming=null;
   stalls=0;
-  preloadJob?.abort();preloadJob=null;preloadKey=null;
+  stopPreload();clearSessionParts();
   for(const req of delivery.pending.values())req.finish(null);
-  $('preload-state').textContent='';
+}
+
+// HLS keeps the playable window in MediaSource. Only fetch beyond its edge
+// when the primary loader is idle. Cache bytes never enter the room barrier.
+function canPreload(){
+  return session&&connected&&version&&streamPlayer&&!sourceLoading&&!sourceFailed&&
+    !navigator.connection?.saveData&&$('preload').checked&&$('disk-cache').checked&&
+    !movie.seeking&&!movie.ended&&room.playback.phase!=='buffering'&&
+    (config.localSourceOwner||![...peers.values()].some(p=>p.congested));
+}
+function firstAfter(parts,position){
+  let low=0,high=parts.length;
+  while(low<high){
+    const mid=(low+high)>>>1,part=parts[mid];
+    if(part.start+part.duration<=position+.1)low=mid+1;
+    else high=mid;
+  }
+  return low;
+}
+async function loadAhead(plan,file,url,signal){
+  const held=sessionParts.get(url);
+  if(held){
+    keepPart(url,held,plan.limit);
+    return held.size;
+  }
+  const cached=await plan.cache?.match(url);
+  if(cached)return Number(cached.headers.get('X-Bytes'))||0;
+  signal.throwIfAborted();
+  let data=await directRead(file,signal);
+  signal.throwIfAborted();
+  if(!data){
+    const response=await fetch(mediaUrl('hls/'+plan.version+'/'+file),{signal,priority:'low'});
+    if(!response.ok)throw Error('fragment unavailable');
+    data=await response.arrayBuffer();
+  }
+  signal.throwIfAborted();
+  if(!data.byteLength)throw Error('empty fragment');
+  if(plan.cache)await cacheWrite(url,data);
+  else keepPart(url,new Blob([data]),plan.limit);
+  return data.byteLength;
+}
+function showPreload(plan,details){
+  const offset=room.video.offset||0;
+  const total=streamCatalog?.duration||room.video.youtubeDuration||movie.duration;
+  const edge=plan.end+offset;
+  const percent=total>0&&Number.isFinite(total)?' · '+Math.min(details.live?99:100,Math.floor(100*edge/total))+'%':'';
+  $('preload-state').textContent='До '+time(edge)+percent;
 }
 async function preloadRemaining(){
-  if(!version||!connected||!streamPlayer||!$('preload').checked||!$('disk-cache').checked||
-     room.video.live||room.playback.phase!=='paused'||movie.seeking||sourceLoading||!await diskCache())return;
-  if(!room?.video||preloadJob||!connected)return;
-  const quality=actualQuality();
-  const track=streamCatalog?.variants.find(v=>v.id===quality&&v.ready);
-  if(!track||!room?.video)return;
-  const expected=version;
-  const name=version+'/'+quality;
-  if(name===preloadKey)return;
-  preloadJob?.abort();
-  preloadKey=name;
+  if(!canPreload()||preloadJob||foreground.size)return;
+  const player=streamPlayer;
+  const level=player.levels[player.currentLevel];
+  const details=level?.details,parts=details?.fragments;
+  if(!parts?.length)return;
+  const quality=actualQuality(),ahead=bufferedAhead(movie);
+  if(ahead<Math.min(15,movie.duration-movie.currentTime-.15))return;
+  const edge=movie.currentTime+ahead;
+  if(preloadPlan&&(preloadPlan.quality!==quality||preloadPlan.version!==version))stopPreload();
   const controller=preloadJob=new AbortController();
   const {signal}=controller;
-  const base='hls/'+expected+'/'+quality+'/';
   try{
-    const request=path=>fetch(mediaUrl(base+path),{priority:'low',signal:AbortSignal.any([signal,AbortSignal.timeout(30000)])});
-    const response=await request('index.m3u8');
-    if(!response.ok)throw Error();
-    const parts=(await response.text()).split(/\r?\n/).map(p=>p.split('?')[0]).filter(p=>/^part-\d+\.m4s$/.test(p));
-    if(!parts.length)throw Error();
-    const offset=Math.floor(parts.length*movie.currentTime/streamCatalog.duration)||0;
-    let n=0,bytes=0;
-    for(const part of ['init.mp4',...parts.slice(offset),...parts.slice(0,offset)]){
+    if(!preloadPlan){
+      const cache=await diskCache();
       if(signal.aborted)return;
-      if(version!==expected||room?.playback.phase!=='paused'||movie.seeking||!connected){
-        preloadKey=null;preloadJob=null;$('preload-state').textContent='';
-        return;
-      }
-      const url=cacheUrl(quality+'/'+part);
-      let data=await cacheRead(url);
-      if(!data){
-        data=await directRead(quality+'/'+part,signal);
-        if(!data){
-          const result=await request(part);
-          if(!result.ok)throw Error();
-          data=await result.arrayBuffer();
-        }
+      // Temporary YouTube media stays confined to this playback session.
+      let limit;
+      if(cache){
+        limit=Number($('cache-size').value)*1024**3;
+        const space=await navigator.storage?.estimate?.().catch(()=>null);
         if(signal.aborted)return;
-        await cacheWrite(url,data);
-      }
-      bytes+=data.byteLength;
-      if(signal.aborted)return;
-      $('preload-state').textContent='На диске · '+Math.floor(++n*100/(parts.length+1))+'%';
-      if(bytes>Number($('cache-size').value)*1024**3)throw Error();
+        if(space?.quota&&Number.isFinite(space.usage)){
+          limit=Math.min(limit,Math.max(0,space.quota-space.usage-32*1024**2));
+        }
+      }else limit=(matchMedia('(pointer: coarse)').matches?48:128)*1024**2;
+      preloadPlan={quality,version,cache,limit,queue:[],bytes:0,end:edge,retry:0};
     }
-    await trimCache(await diskCache());
-    if(!signal.aborted)preloadJob=null;
-  }catch{
-    if(!signal.aborted){
+    const plan=preloadPlan;
+    if(plan.retry>Date.now())return;
+    while(plan.queue.length&&plan.queue[0].end<=edge+.1){
+      const item=plan.queue.shift();
+      plan.bytes-=item.size;
+      forgetPart(item.url);
+    }
+    plan.end=Math.max(edge,plan.end);
+    showPreload(plan,details);
+    if(!plan.limit){$('preload-state').textContent='Мало места в браузере';return;}
+    for(let i=firstAfter(parts,plan.end);i<parts.length;i++){
+      if(signal.aborted||!canPreload()||foreground.size||actualQuality()!==quality||
+         plan.bytes>=plan.limit*.9||bufferedAhead(movie)<12)return;
+      const part=parts[i];
+      const file=new URL(part.url,location.href).pathname.split('/').slice(-2).join('/');
+      if(!fragmentPattern.test(file)||!file.startsWith(quality+'/')||part.start>plan.end+.3)return;
+      const url=cacheUrl(file);
+      const timeout=AbortSignal.any([signal,AbortSignal.timeout(20000)]);
+      // A foreground request for this exact fragment can join our transfer.
+      const done=loadAhead(plan,file,url,timeout);
+      plan.pending={url,done};
+      const size=await done;
+      if(signal.aborted)return;
+      plan.pending=null;
+      plan.end=part.start+part.duration;
+      plan.bytes+=size;
+      plan.queue.push({url,size,end:plan.end});
+      showPreload(plan,details);
+    }
+  }catch(error){
+    if(signal.aborted)return;
+    if(preloadPlan){
+      preloadPlan.pending=null;
+      preloadPlan.retry=Date.now()+(error.name==='QuotaExceededError'?30000:4000);
+    }
+    $('preload-state').textContent=error.name==='QuotaExceededError'?'Мало места в браузере':'Повторим подгрузку';
+  }finally{
+    if(preloadJob===controller){
       preloadJob=null;
-      $('preload-state').textContent='Загрузка остановлена. Проверь сеть и лимит кэша.';
-      setTimeout(()=>{if(preloadKey===name&&!preloadJob)preloadKey=null;},30000);
+      if(preloadPlan)preloadPlan.pending=null;
     }
   }
 }
 setInterval(()=>{
   if(!session||!version)return;
-  if(room.playback.phase!=='paused'||movie.seeking||!connected){
-    if(preloadJob){preloadJob.abort();preloadKey=null;preloadJob=null;$('preload-state').textContent='';}
-  }else if(bufferedAhead(movie)>=Math.min(12,movie.duration-movie.currentTime))preloadRemaining().catch(()=>{});
+  if(!canPreload()){
+    preloadJob?.abort();preloadJob=null;
+  }else if(!preloadJob)preloadRemaining().catch(()=>{});
+},750);
+setInterval(()=>{
+  if(!session||!version)return;
   // A dropped initial GET can miss the last media event for a cached film.
-  if(connected&&!streamCatalog&&!catalogPending){
+  if(connected&&(!streamCatalog||!currentStream&&!room.video.live)&&!room.video.anime&&!catalogPending){
     catalogPending=true;
     loadCatalog().catch(()=>{}).finally(()=>{catalogPending=false;});
   }
@@ -295,7 +421,7 @@ function adjustQuality(){
 
 async function warmNext(){
   const key=room?.queue?.[0]?.key;
-  if(!key||warming||key===warmKey||!session||!connected||!$('disk-cache').checked||
+  if(room?.video?.temporary||room?.queue?.[0]?.pending||room?.queue?.[0]?.expiresAt||!key||warming||key===warmKey||!session||!connected||!$('disk-cache').checked||
      !window.caches||navigator.connection?.saveData||preloadJob||room.playback.phase==='buffering'||
      version&&bufferedAhead(movie)<Math.min(16,movie.duration-movie.currentTime))return;
   const controller=warming=new AbortController(),signal=controller.signal;

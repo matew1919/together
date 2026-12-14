@@ -18,6 +18,10 @@ export function roomPosition(room,now=Date.now()) {
 }
 
 export function setPlayback(room,phase,position,now=Date.now(),rate=room.playback?.rate||1) {
+  // A pause sent during buffering may arrive after automatic resume.
+  // Never apply it to a new play started after a manual pause.
+  if(!room.playback||room.playback.phase==='paused'||phase==='paused')
+    room.intentStart=(room.playback?.sequence||0)+1;
   room.playback={
     phase,position,rate,paused:phase!=='playing',
     at:now+(phase==='playing'?START_LEAD_MS:0),
@@ -32,7 +36,8 @@ export function readiness(playback,watch,now=Date.now(),growing=false) {
   if(watch.failed)return 'error';
   if(watch.switching)return 'switching';
   if(watch.seeking||Math.abs(watch.position-playback.position)>0.4)return 'seeking';
-  if(watch.waiting||!watch.duration||watch.position+watch.bufferAhead-playback.position<required-0.2)return 'loading';
+  if(!watch.duration||watch.position+(watch.checkedSeconds??watch.bufferAhead)-playback.position<required-0.2)return 'loading';
+  if(watch.waiting)return watch.readyState===undefined?'loading':'decoding';
   return watch.paused?'ready':'stopping';
 }
 export function watchReady(...args){return readiness(...args)==='ready';}
@@ -42,9 +47,24 @@ export function waitingMember(member,now=Date.now()) {
   return !!member.stream||!!member.present&&(!member.disconnectedAt||now-member.disconnectedAt<RECONNECT_WAIT_MS);
 }
 
+// A phone can keep playing native video while iOS suspends the page and its
+// watch reports. Only exempt a guest for the film that was actually in PiP.
+export function isPipGuest(room,member) {
+  return member!==room.members.get(room.host)&&!!room.video&&
+    member.watch?.pictureInPicture===true&&member.watch.version===room.video.version;
+}
+
 export function updateGroupPlayback(room,now=Date.now()) {
   const playback=room.playback;
-  const members=[...room.members.values()].filter(member=>waitingMember(member,now));
+  const members=[...room.members.values()].filter(member=>{
+    if(!waitingMember(member,now)||isPipGuest(room,member))return false;
+    if(!member.stream||member===room.members.get(room.host))return true;
+    const w=member.watch,joining=member.joiningPlayback;
+    if(joining?.sequence===playback.sequence&&now<joining.until&&!w?.failed)return false;
+    // A guest waiting for browser permission can catch up locally.
+    return !(w?.gestureRequired&&w.version===room.video?.version&&
+      w.sequence===playback.sequence&&now-w.at<=WATCH_TIMEOUT_MS);
+  });
   if(playback.phase==='buffering'&&members.length&&room.members.get(room.host)?.stream) {
     const ready=members.every(({stream,watch})=>stream&&watchReady(playback,watch,now,room.video?.growing));
     if(ready){setPlayback(room,'playing',playback.position,now);return true;}
@@ -54,7 +74,7 @@ export function updateGroupPlayback(room,now=Date.now()) {
       !stream||now>=playback.at+STALL_GRACE_MS&&(
         !watch||now-watch.at>WATCH_TIMEOUT_MS||
         watch.sequence===playback.sequence&&(watch.blocked||watch.waiting||
-          (watch.paused||watch.bufferAhead<LOW_BUFFER*(playback.rate||1))&&(room.video?.growing||watch.duration-watch.position>1))
+          (watch.paused||watch.checkedSeconds===undefined&&watch.bufferAhead<LOW_BUFFER*(playback.rate||1))&&(room.video?.growing||watch.duration-watch.position>1))
       )
     );
     if(stalled.length) {

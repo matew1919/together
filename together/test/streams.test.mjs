@@ -31,7 +31,10 @@ test('HLS выдаётся только участнику комнаты, вк�
   const headers={Authorization:'Bearer '+member.token};const upload=await fetch(prefix+'/upload',{method:'POST',headers:{...headers,'X-File-Name':'test.mp4'},body:await readFile(fixture)});assert.equal(upload.status,200);await waitForStreams();
   const catalog=await fetch(prefix+'/media',{headers}).then(r=>r.json());assert.equal(catalog.status,'ready');
   const stream=prefix+'/hls/'+catalog.version+'/360/';assert.equal((await fetch(stream+'index.m3u8')).status,401);
-  const master=await fetch(prefix+'/hls/'+catalog.version+'/master.m3u8?token='+member.token).then(r=>r.text());assert.match(master,/360\/index.m3u8\?token=/);assert.doesNotMatch(master,/source\/index/);
+  const playlistURL=prefix+'/hls/'+catalog.version+'/master.m3u8?token='+member.token;
+  const head=await fetch(playlistURL,{method:'HEAD'});
+  assert.equal(head.status,200);
+  const master=await fetch(playlistURL).then(r=>r.text());assert.equal(Number(head.headers.get('content-length')),Buffer.byteLength(master));assert.match(master,/360\/index.m3u8\?token=/);assert.doesNotMatch(master,/source\/index/);
   const manifest=await fetch(stream+'index.m3u8?token='+member.token).then(r=>r.text());assert.match(manifest,/init.mp4\?token=/);
   const init=await fetch(stream+'init.mp4?token='+member.token);assert.equal(init.status,200);assert.equal(init.headers.get('content-type'),'video/mp4');assert.ok((await init.arrayBuffer()).byteLength>0);
   const part=await fetch(stream+'part-000000.m4s?token='+member.token);assert.equal(part.status,200);assert.ok((await part.arrayBuffer()).byteLength>0);
@@ -41,3 +44,50 @@ test('HLS выдаётся только участнику комнаты, вк�
 });
 
 test('480p готовится только после запроса, 360p готовится по умолчанию',async()=>{const dir=await mkdtemp(path.join(os.tmpdir(),'together-demand-'));const video={path:path.join(dir,'clip.mp4'),version:'demand-'+Date.now()};try{await exec('ffmpeg',['-hide_banner','-loglevel','error','-f','lavfi','-i','color=c=green:size=640x480:rate=12','-t','3','-c:v','libx264','-threads','1','-pix_fmt','yuv420p','-y',video.path]);prepareStreams(video);await waitForStreams();let catalog=describeStreams(video);assert.equal(catalog.variants.find(v=>v.id==='360').ready,true);assert.equal(catalog.variants.find(v=>v.id==='480').ready,false);assert.equal(catalog.variants.find(v=>v.id==='480').requested,false);prepareStreams(video,()=>{},'480');await waitForStreams();catalog=describeStreams(video);assert.equal(catalog.variants.find(v=>v.id==='480').ready,true);assert.equal(catalog.variants.find(v=>v.id==='480').requested,true);}finally{await cancelStreams(video);await rm(dir,{recursive:true,force:true});}});
+
+test('new foreground film preempts background work and offers a synchronized adaptive pair',async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'together-priority-'));
+ const old={path:path.join(dir,'old.mp4')},next={path:path.join(dir,'next.mp4')};
+ let priority=1,stopped=false,started=false;
+ try{
+  for(const video of [old,next])await exec('ffmpeg',['-v','error','-f','lavfi','-i','color=blue:size=1280x720:rate=12',
+    '-t',video===old?'90':'10','-c:v','libx264','-preset','ultrafast','-threads','1','-g','48',video.path]);
+  await new Promise(resolve=>prepareStreams(old,media=>{
+    if(media.variants.some(v=>v.processing)){started=true;resolve();}
+    if(started&&media.status==='queued')stopped=true;
+  },null,()=>priority));
+  priority=0;
+  prepareStreams(next);
+  await waitForStreams();
+  assert(stopped);
+  assert.equal(describeStreams(old).status,'queued');
+  assert(!describeStreams(old).variants.some(v=>v.failed));
+  const media=describeStreams(next);
+  for(const id of ['360','720'])assert(media.variants.find(v=>v.id===id).ready);
+  const lengths=async id=>(await readFile((await streamAsset(next,id,'index.m3u8')).path,'utf8')).match(/#EXTINF:.+/g);
+  assert.deepEqual(await lengths('360'),await lengths('720'));
+ }finally{
+  await cancelStreams(old);await cancelStreams(next);await rm(dir,{recursive:true,force:true});
+ }
+});
+
+test('switch during initial metadata probe leaves the previous video playable on return',async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'together-probe-'));
+ const old={path:path.join(dir,'old.mp4')},next={path:path.join(dir,'next.mp4')};
+ let priority=2;
+ try{
+  for(const video of [old,next])await exec('ffmpeg',['-v','error','-f','lavfi','-i','color=blue:size=320x180:rate=10',
+    '-t','2','-c:v','libx264','-preset','ultrafast','-threads','1',video.path]);
+  prepareStreams(old,()=>{},null,()=>priority);
+  priority=0;
+  prepareStreams(next);
+  await waitForStreams();
+  assert.equal(describeStreams(next).status,'ready');
+  assert.equal(describeStreams(old).status,'queued');
+  prepareStreams(old);
+  await waitForStreams();
+  assert.equal(describeStreams(old).status,'ready');
+ }finally{
+  await cancelStreams(old);await cancelStreams(next);await rm(dir,{recursive:true,force:true});
+ }
+});

@@ -1,6 +1,34 @@
 'use strict';
+const controlsIdleMs=2200;
 const floatCards=new Map();
 let pinnedCamera=null,dragPoint=null,floatPosition=null,idleTimer;
+// A negotiated video track is not proof of a picture. Keep the portrait
+// until this particular video element can actually display its first frame.
+function bindCamera(video,track){
+  track=track||null;
+  if((video.srcObject?.getVideoTracks()[0]||null)===track){
+    if(!track)video.hidden=true;
+    return;
+  }
+  const main=video.parentElement.classList.contains('person');
+  const show=visible=>{
+    if(video.hidden===!visible)return;
+    video.hidden=!visible;
+    if(main){refreshCameraWindow();renderStage();}
+  };
+  video.hidden=true;
+  video.onloadeddata=video.onplaying=video.onresize=video.onwaiting=video.onpause=video.onerror=null;
+  video.srcObject=track?new MediaStream([track]):null;
+  if(!track)return;
+  const ready=()=>{
+    if(video.srcObject?.getVideoTracks()[0]!==track)return;
+    show(!video.paused&&video.readyState>=2&&video.videoWidth>0&&video.videoHeight>0&&
+      track.readyState==='live'&&track.enabled&&!track.muted);
+  };
+  video.onloadeddata=video.onplaying=video.onresize=ready;
+  video.onpause=video.onerror=video.onwaiting=()=>show(false);
+  video.play().then(ready,()=>{if(video.srcObject?.getVideoTracks()[0]===track)show(false);});
+}
 function placeCameras(){
   const panel=$('floating-cameras'),dock=$('stage-dock');
   if(panel.hidden||!floatPosition||dock.hidden)return;
@@ -39,7 +67,7 @@ function renderStage(){
   const allow=$('enable-play'),surface=expandedScreen||(callView?document.body:$('screen'));
   if(allow.parentElement!==surface){
     surface.append(allow);
-    allow.textContent=surface===$('screen')?'▶ Нажми, чтобы начать просмотр':'▶ Разрешить воспроизведение фильма';
+    allow.textContent=surface===$('screen')?'▶ Смотреть здесь':'▶ Разрешить воспроизведение фильма';
   }
   const focus=callView&&focusedTile?.classList.contains('screen-tile')?focusedTile:null;
   $('watch-stream').hidden=!session||!screenCards.size;
@@ -52,6 +80,7 @@ function renderStage(){
     if(!$('mini-chat').hidden)chatOverlay(false);
     return;
   }
+  if(dock.hidden||dock.parentElement!==target)wakeStage();
   if(dock.parentElement!==target)target.append(dock);
   dock.hidden=false;
   $('float-pop').hidden=!window.documentPictureInPicture;
@@ -80,15 +109,10 @@ function renderStage(){
       floatCards.set(id,tile);
     }
     const video=tile.querySelector('video');
-    if((video.dataset.track||'')!==(track?.id||'')){
-      video.srcObject=track?new MediaStream([track]):null;
-      video.dataset.track=track?.id||'';
-      if(track)video.play().catch(()=>{});
-    }
-    video.hidden=!track;
+    bindCamera(video,track);
     tile.title=(id===pinnedCamera?'Открепить · ':'Закрепить · ')+member.name;
     tile.setAttribute('aria-pressed',String(id===pinnedCamera));
-    tile.querySelector('b').textContent=member.name.slice(0,2).toUpperCase();
+    renderAvatar(tile.querySelector('b'),member);
     tile.querySelector('span').textContent=id===session.id?'Вы':member.name;
   }
   for(const [id,tile] of floatCards)if(!active.has(id)){
@@ -104,7 +128,7 @@ function wakeStage(){
   const dock=$('stage-dock');
   dock.classList.remove('quiet');
   clearTimeout(idleTimer);
-  idleTimer=setTimeout(()=>dock.classList.add('quiet'),2800);
+  idleTimer=setTimeout(()=>dock.classList.add('quiet'),controlsIdleMs);
 }
 function installStage(){
   const panel=$('floating-cameras'),grip=$('float-grip'),dock=$('stage-dock');
@@ -140,12 +164,13 @@ function installStage(){
   };
   new ResizeObserver(placeCameras).observe(dock);
   new ResizeObserver(placeCameras).observe(panel);
-  for(const event of ['pointermove','pointerdown','focusin'])document.addEventListener(event,wakeStage,{passive:true});
-  document.addEventListener('keydown',event=>{
-    if(dock.hidden||event.target.closest('input,textarea,select')||event.altKey||event.ctrlKey||event.metaKey||event.repeat||document.querySelector('dialog[open]'))return;
-    if(event.code==='KeyC'){showCameras(panel.hidden);wakeStage();}
-    if(event.code==='Escape'&&!$('mini-chat').hidden)chatOverlay(false);
-  });
+  // On touch, wait until the tap has a target. Showing tools on pointerdown
+  // would let that same tap toggle a previously invisible microphone.
+  for(const event of ['pointermove','pointerdown'])document.addEventListener(event,e=>{
+    if(e.pointerType!=='touch')wakeStage();
+  },{passive:true});
+  document.addEventListener('click',wakeStage,{capture:true,passive:true});
+  document.addEventListener('focusin',wakeStage);
 }
 
 function addVolume(tile,audio){

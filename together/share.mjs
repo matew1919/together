@@ -5,7 +5,7 @@ import {existsSync} from 'node:fs';
 import {createInterface as prompt} from 'node:readline/promises';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
-import {checkTuna,forwarding,guestPort,tunaOptions,tunaProblem} from './tuna.mjs';
+import {checkTuna,directTuna,forwarding,guestPort,tunaOptions,tunaProblem} from './tuna.mjs';
 import path from 'node:path';
 import {createApp} from './server.mjs';
 
@@ -78,13 +78,29 @@ async function offerSetup(problem){
   connect();
 }
 
-function connect(){
+async function connect(){
   if(stopping||tunnel)return;
   notice='Проверяем публичную ссылку Tuna…';
   const env={...process.env,TUNA_TUI:'0'};
   // Keep options from a separate Tuna file server out of the Together tunnel.
   for(const name of ['TUNA_FILE_SERVER','TUNA_FILE_SERVER_SPA','TUNA_WEBDAV','TUNA_DOMAIN','TUNA_SUBDOMAIN'])delete env[name];
+  let direct;
+  if(process.platform==='darwin'&&executable===installed&&!env.TUNA_PROXY&&env.TOGETHER_TUNA_DIRECT!=='0'){
+    try{
+      direct=await directTuna(env.TOGETHER_TUNA_INTERFACE||'en0');
+      if(stopping){direct.close();return;}
+      env.TUNA_PROXY=direct.url;
+    }catch{
+      if(stopping)return;
+      console.warn('Прямой маршрут недоступен. Проверь Python 3.9+ и интерфейс сети. Tuna использует обычный маршрут macOS.');
+    }
+  }
   const child=tunnel=spawn(executable,args,{stdio:['ignore','pipe','pipe'],env});
+  if(direct){
+    const interrupted=()=>{if(!stopping&&tunnel===child)child.kill();};
+    if(direct.child.exitCode!==null||direct.child.signalCode)interrupted();
+    else direct.child.once('exit',interrupted);
+  }
   let candidate,problem,healthTimer,probe,failures=0;
   const deadline=setTimeout(()=>{
     console.warn('Tuna не выдала адрес за 45 секунд. Проверь подключение и вход в Tuna.');
@@ -144,6 +160,7 @@ function connect(){
     clearTimeout(healthTimer);
     probe?.abort();
     tunnel=null;publicUrl=null;
+    direct?.close();
     server.emit('diagnostic','tunnel_closed',{address:candidate,code,signal,problem,stopping});
     if(stopping)return;
     if(problem&&problem!=='limit'){

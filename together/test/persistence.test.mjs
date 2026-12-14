@@ -20,7 +20,7 @@ test('обновление и перезапуск сохраняют идент
   running=await start();
   const resumed=await post(running.base,prefix+'/join',{name:'Ведущий',token:owner.token});assert.equal(resumed.status,200);assert.equal(resumed.value.id,owner.id);assert.equal(resumed.value.room,owner.room);
   assert.equal((await post(running.base,prefix+'/join',{token:'invalid'})).status,401);
-  controller=new AbortController();const response=await fetch(running.base+prefix+'/events?token='+owner.token,{signal:controller.signal});const reader=response.body.getReader();let text='';while(!text.includes('data: '))text+=new TextDecoder().decode((await reader.read()).value);const state=JSON.parse(text.split('data: ')[1].split('\n')[0]);assert.equal(state.members.length,2);assert.equal(state.host,owner.id);
+  controller=new AbortController();const response=await fetch(running.base+prefix+'/events?token='+owner.token,{signal:controller.signal});const reader=response.body.getReader();let text='';while(!text.includes('data: '))text+=new TextDecoder().decode((await reader.read()).value);const state=JSON.parse(text.split('data: ')[1].split('\n')[0]);assert.equal(state.members.length,1);assert.equal(state.host,owner.id);
  }finally{controller?.abort();running.server.closeAllConnections();await new Promise(resolve=>running.server.close(resolve));}
 });
 

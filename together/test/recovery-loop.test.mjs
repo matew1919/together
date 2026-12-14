@@ -10,7 +10,7 @@ function simulate(fetch){
   const client=vm.createContext({
     window:{addEventListener(){}},document:{body:{classList:{toggle(){}}}},
     $:()=>notice,crypto,fetch,AbortSignal,
-    session:{id:'alice'},events:{close(){}},connected:true,
+    room:{},session:{id:'alice'},events:{close(){}},connected:true,
     startTimer:null,reconnectTimer:null,reconnectReason:null,
     movie:{pause(){}},access(){},renderHostSelector(){},updateBufferDisplay(){},
     mediaUrl:()=>'/session',connect(){connections++;},
@@ -58,4 +58,13 @@ test('выход отменяет повторный вход даже при з
   await pending;
   assert.equal(room.connections(),0);
   assert.equal(room.timers.size,0);
+});
+
+test('удалённый участник при обрыве SSE не входит заново',async()=>{
+  const room=simulate(async()=>new Response(null,{status:410,headers:{'X-Together':'1'}}));
+  let removed=false;
+  room.client.removedFromRoom=()=>{removed=true;room.client.cancelRecovery();};
+  room.client.reconnect('events_closed');
+  await room.tick();
+  assert(removed);assert.equal(room.timers.size,0);assert.equal(room.connections(),0);
 });

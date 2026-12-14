@@ -1,17 +1,18 @@
 'use strict';
-let audioChoice=0,originalTimer,captionUrl,previewUrl;
+let audioChoice=0,captionUrl,previewUrl;
 function showReadiness(group){
   const list=$('readiness');
   list.hidden=!group||!connected;
   if(list.hidden)return;
   const reasons={
-    blocked:'Нужно нажать ▶',switching:'Меняет качество',error:'Ошибка плеера',seeking:'Перемотка',
+    decoding:'Готовим кадр',blocked:'Нужно нажать ▶',switching:'Меняет качество',error:'Ошибка плеера',seeking:'Перемотка',
     report:'Ожидаем данные',stopping:'Синхронизация',ready:'Готово'
   };
   const shown=new Set();
   for(const member of room.members){
     if(!member.present&&member.id!==room.host)continue;
     const report=watchPositions.get(member.id);
+    if(member.id!==room.host&&report?.pictureInPicture&&report.version===room.video.version)continue;
     const fresh=report&&report.sequence===room.playback.sequence&&Date.now()-report.receivedAt<5500;
     const reason=fresh?report.reason:'report';
     const need=Math.min(5*(room.playback.rate||1),room.video.growing||!report?.duration?Infinity:Math.max(0,report.duration-room.playback.position));
@@ -20,8 +21,11 @@ function showReadiness(group){
     if(!member.online){
       const seconds=Math.ceil((member.waitUntil-serverNow())/1000);
       text=seconds>0?'Нет сети · '+seconds+' с':'Ведущий вне сети';
+    }else if(reason==='decoding'){
+      value=1;
+      text=report.unlocking?'Включаем плеер':report.nudged?'Проверяем кадр':'Готовим кадр';
     }else if(reason==='loading'){
-      const buffer=report.bufferAhead;
+      const buffer=report.checkedSeconds??report.bufferAhead;
       value=Math.min(1,buffer/Math.max(need,.1));
       text=buffer.toFixed(1)+' / '+need.toFixed(1)+' с';
       if(report.mbps){
@@ -52,7 +56,6 @@ function showReadiness(group){
 }
 function resetTracks(){
   audioChoice=0;
-  clearTimeout(originalTimer);originalTimer=null;
   $('captions').replaceChildren(new Option('Выкл.',''));
   $('soundtrack').replaceChildren();
   $('movie-tools').hidden=!version;
@@ -157,7 +160,7 @@ function installControls(){
   $('preload').disabled=!$('disk-cache').checked;
   $('clear-local').onclick=async()=>{
     stopDelivery();$('preload').checked=false;$('preload').onchange();
-    cacheGeneration++;cacheJob=null;warmKey=null;
+    cacheGeneration++;cacheJob=null;cacheSizes.clear();warmKey=null;
     try{await caches.delete(cacheName);toast('Кэш видео в браузере очищен');}
     catch{toast('Браузер не разрешил очистку');}
   };

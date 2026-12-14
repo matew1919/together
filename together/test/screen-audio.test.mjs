@@ -4,7 +4,8 @@ import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 
 const source=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
-const screenFunctions=source.slice(source.indexOf('function updateScreenButton('),source.indexOf('function getLibraryKey('));
+const screenFunctions=source.slice(source.indexOf('function outgoingMedia()'),source.indexOf('function makePeer(id)'))+
+  source.slice(source.indexOf('function updateScreenButton('),source.indexOf('function getLibraryKey('));
 
 function setup({surface='window',restriction=true,supported=true,withAudio=true,audio=true}={}) {
   const video={readyState:'live',getSettings:()=>({displaySurface:surface}),addEventListener(){},stop(){this.readyState='ended';}};
@@ -22,7 +23,7 @@ function setup({surface='window',restriction=true,supported=true,withAudio=true,
   let constraints;
   const sent=[];
   const context={
-    session:{id:'owner'},displayCapture:null,screenCards:new Map(),peers:new Map(),
+    session:{id:'owner'},media:{getVideoTracks:()=>[]},displayCapture:null,screenCards:new Map(),peers:new Map(),
     navigator:{mediaDevices:{
       getSupportedConstraints:()=>({restrictOwnAudio:supported}),
       getDisplayMedia:async value=>{constraints=value;return capture;}

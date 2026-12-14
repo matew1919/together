@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Together</title>
+  <defs>
+    <linearGradient id="frame" x2=".28" y2="1">
+      <stop stop-color="#98ac98"/><stop offset=".35" stop-color="#445552"/><stop offset=".78" stop-color="#172424"/><stop offset="1" stop-color="#41554b"/>
+    </linearGradient>
+    <radialGradient id="graphite" cx=".28" cy="0" r="1.01">
+      <stop stop-color="#455853"/><stop offset=".45" stop-color="#23302e"/><stop offset="1" stop-color="#0b1014"/>
+    </radialGradient>
+    <radialGradient id="glow"><stop stop-color="#bcf759" stop-opacity=".42"/><stop offset="1" stop-color="#8efc57" stop-opacity="0"/></radialGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2=".6" y2="1">
+      <stop stop-color="#e4ffb4"/><stop offset=".57" stop-color="#a1dc58"/><stop offset="1" stop-color="#579833"/>
+    </linearGradient>
+    <linearGradient id="lime" x1=".12" y1="0" x2=".65" y2="1">
+      <stop stop-color="#f4ffd5"/><stop offset=".26" stop-color="#ddff9e"/><stop offset=".65" stop-color="#bef66d"/><stop offset="1" stop-color="#98e745"/>
+    </linearGradient>
+    <linearGradient id="ink" x2="0" y2="1"><stop stop-color="#080f11"/><stop offset="1" stop-color="#273627"/></linearGradient>
+    <filter id="shadow" x="-.25" y="-.25" width="1.5" height="1.6"><feGaussianBlur stdDeviation="17"/></filter>
+    <path id="tile" d="M512 100C700 100 784 100 849 160S924 302 924 512 924 800 859 861 716 924 512 924 230 924 165 861 100 722 100 512 110 221 175 160 324 100 512 100Z"/>
+    <path id="play" d="M298 333C298 248 361 210 439 253L753 432C828 475 828 548 753 591L439 770C361 814 298 775 298 690Z"/>
+    <path id="t" d="M437 400L507 361V433H583V496H507V574Q507 607 540 607Q561 607 579 597V653Q555 668 519 668Q437 668 437 583V496H395V443Q437 441 437 400Z"/>
+  </defs>
+  <use xlink:href="#tile" transform="translate(0 18)" fill="#000" opacity=".37" filter="url(#shadow)"/>
+  <use xlink:href="#tile" fill="url(#frame)"/>
+  <use xlink:href="#tile" transform="translate(7 5) scale(.986)" fill="url(#graphite)"/>
+  <ellipse cx="505" cy="521" rx="395" ry="397" fill="url(#glow)"/>
+  <use xlink:href="#play" transform="translate(1 38)" fill="#000" opacity=".78" filter="url(#shadow)"/>
+  <use xlink:href="#play" transform="translate(0 13)" fill="url(#edge)"/>
+  <use xlink:href="#play" transform="translate(0 -10)" fill="url(#lime)" stroke="url(#lime)" stroke-width="6"/>
+  <use xlink:href="#t" transform="translate(1 3)" fill="#f3ffb0"/>
+  <use xlink:href="#t" fill="url(#ink)"/>
+  <path d="M643 254Q705 251 714 183Q724 251 785 254Q724 259 714 325Q705 259 643 254Z" fill="#e1ffac"/>
+</svg>

@@ -5,6 +5,7 @@ services:
     environment:
       PUBLIC_URL: https://${DOMAIN:?Set DOMAIN in .env}
       MAX_VIDEO_GB: ${MAX_VIDEO_GB:-8}
+      YOUTUBE_ALLOW_REMOTE: ${YOUTUBE_ALLOW_REMOTE:-0}
       ICE_SERVERS: ${ICE_SERVERS:-}
     volumes:
       - videos:/app/.data

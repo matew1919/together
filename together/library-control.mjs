@@ -22,6 +22,15 @@ export async function libraryControl(data,library,rooms){
       return true;
     }finally{cleaningIds.delete(id);}
   }
+  async function expire(video){
+    const id=video.assetId;
+    if(busy(id))return;
+    cleaningIds.add(id);
+    try{
+      await cancelStreams(video);
+      await library.remove(id);
+    }finally{cleaningIds.delete(id);}
+  }
   async function list(viewer){
     const videos=library.list(viewer);
     for(const item of videos){
@@ -51,5 +60,5 @@ export async function libraryControl(data,library,rooms){
     await trim();
     return true;
   }
-  return {list,prune,configure,trim,busy};
+  return {list,prune,expire,configure,trim,busy};
 }

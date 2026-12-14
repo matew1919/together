@@ -9,7 +9,7 @@ function watchHistory(){
 }
 function rememberProgress(){
   const key=room?.video?.key;
-  if(!key||room.video.live||sourceLoading||!version||!movie.currentTime)return;
+  if(!key||room.video.anime||room.video.live||sourceLoading||!version||!movie.currentTime)return;
   const history=watchHistory();
   history[key]={position:movie.ended?0:targetPosition(),duration:streamCatalog?.duration||movie.duration,at:Date.now()};
   try{localStorage.setItem('together-history',JSON.stringify(history));}catch{}
@@ -32,7 +32,7 @@ function updateQueue(){
   $('next').hidden=!host();
   $('queue-items').replaceChildren(...entries.map((entry,index)=>{
     const line=document.createElement('div'),name=document.createElement('span');
-    name.textContent=(index+1)+'. '+entry.name;
+    name.textContent=(index+1)+'. '+(entry.pending?'Загрузка · ':'')+entry.name;
     line.append(name);
     if(host())line.append(actionButton('Убрать',()=>command('queue',{action:'remove',index,key:entry.key})));
     return line;
@@ -93,6 +93,10 @@ async function openLibrary(){
       name.textContent=video.name;
       meta.textContent=fileSize(video.size)+(saved?' · '+new Date(saved.at).toLocaleDateString('ru'):'')+
         (resume?' · '+time(saved.position)+' из '+time(saved.duration):saved?' · просмотрено':'');
+      if(video.expiresAt){
+        const audio=video.youtubeAudio==='original'?'оригинальная дорожка':'язык не проверен';
+        meta.textContent+=' · YouTube · '+audio+' · удалится '+new Date(video.expiresAt).toLocaleString('ru',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+      }
       async function select(position){
         if(libraryBusy)return;
         libraryBusy=true;

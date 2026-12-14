@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
-import {playbackPosition,setPlayback,updateGroupPlayback} from '../playback.mjs';
+import {playbackPosition,setPlayback,updateGroupPlayback,readiness} from '../playback.mjs';
 
 const source=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
 
@@ -114,4 +114,109 @@ test('комната ждёт зрителя, переставшего отпр�
   assert.equal(updateGroupPlayback(room,8650),true);
   assert.equal(room.playback.phase,'buffering');
   assert.equal(room.playback.position,21);
+});
+
+function frameFixture(){
+  const movie={currentTime:0,paused:true,readyState:2,buffered:{length:1,start:()=>0,end:()=>30.8}};
+  const c=vm.createContext({movie,room:{video:{},playback:{phase:'buffering',sequence:2,position:0,rate:1}},
+    sourceLoading:false,sourceFailed:false,autoplayBlocked:false,unlocking:false,frameRecovery:null});
+  vm.runInContext(source.slice(source.indexOf('function bufferedAhead('),source.indexOf('function localTime('))+
+    source.slice(source.indexOf('function needsFrameClick('),source.indexOf('async function shareWatchPosition(')),c);
+  return c;
+}
+
+test('полный буфер без декодированного кадра не запускает группу до фактической готовности',()=>{
+  const {room,host,friend,report}=setup();
+  report(host);
+  report(friend,{waiting:true,readyState:2,bufferAhead:30.8});
+  assert.equal(readiness(room.playback,friend.watch,1000),'decoding');
+  assert.equal(updateGroupPlayback(room,1000),false);
+  report(friend,{waiting:false,readyState:4,bufferAhead:30.8});
+  assert.equal(updateGroupPlayback(room,1100),true);
+});
+
+test('если кадр не появляется, одна локальная перемотка и затем кнопка запуска',()=>{
+  const c=frameFixture();
+  c.recoverBufferedFrame(1534,0);
+  c.recoverBufferedFrame(1534,1300);
+  assert.equal(c.movie.currentTime,.08);
+  assert.equal(c.room.playback.position,0);
+  c.movie.currentTime=.09;
+  c.recoverBufferedFrame(1534,5200);
+  assert.equal(c.movie.currentTime,.09);
+  assert.equal(c.needsFrameClick(),true);
+  c.movie.readyState=4;
+  c.recoverBufferedFrame(1534,5400);
+  assert.equal(c.needsFrameClick(),false);
+  assert.equal(c.frameRecovery,null);
+});
+
+test('неподготовленный буфер, пауза и перемотка не вызывают попытку сдвига',()=>{
+  for(const modify of [c=>c.movie.buffered.end=()=>2,c=>c.movie.seeking=true,c=>c.room.playback.phase='paused',
+    c=>c.autoplayBlocked=true,c=>c.sourceLoading=true,c=>c.movie.readyState=4]){
+    const c=frameFixture();
+    modify(c);
+    for(const now of [0,1300,6000])c.recoverBufferedFrame(1534,now);
+    assert.equal(c.movie.currentTime,0);
+    assert.equal(c.needsFrameClick(),false);
+  }
+});
+
+test('запрет автозапуска гостю не останавливает остальных, потеря связи всё ещё учитывается',()=>{
+  const {room,host,friend,report}=setup();
+  room.video={version:'v'};
+  const blocked={blocked:true,gestureRequired:true,version:'v',paused:true};
+  report(host);
+  report(friend,blocked);
+  assert.equal(updateGroupPlayback(room,1100),true);
+  assert.equal(room.playback.phase,'playing');
+  report(host,{paused:false,at:4000});
+  report(friend,{...blocked,at:4000});
+  assert.equal(updateGroupPlayback(room,4000),false);
+  friend.present=true;friend.stream=null;
+  assert.equal(updateGroupPlayback(room,4050),true);
+  assert.equal(room.playback.phase,'buffering');
+  friend.stream=true;
+  report(friend,{at:5000});
+  report(host,{...blocked,at:5000});
+  assert.equal(updateGroupPlayback(room,5100),false);
+});
+
+test('новый зритель догоняет текущий просмотр до 10 секунд, общий старт всё равно синхронный',()=>{
+  const {room,host,friend,report}=setup();
+  setPlayback(room,'playing',20,1000);
+  friend.joiningPlayback={sequence:room.playback.sequence,until:14000};
+  report(host,{paused:false,at:12000});
+  report(friend,{waiting:true,bufferAhead:0,at:12000});
+  assert.equal(updateGroupPlayback(room,12000),false);
+  assert.equal(updateGroupPlayback(room,14000),true);
+  assert.equal(room.playback.phase,'buffering');
+  report(host,{at:14100});
+  assert.equal(updateGroupPlayback(room,14100),false);
+});
+
+test('приостановка вкладки зрителя в PiP не останавливает остальных, обычное ожидание возвращается после выхода',()=>{
+  const {room,host,friend,report}=setup();
+  room.video={version:'v1'};
+  report(host);
+  report(friend,{pictureInPicture:true,version:'v1',waiting:true,bufferAhead:0});
+  assert.equal(updateGroupPlayback(room,1000),true);
+  report(host,{at:9000,paused:false,position:27});
+  assert.equal(updateGroupPlayback(room,9000),false);
+  friend.stream=null;friend.present=true;friend.disconnectedAt=9000;
+  assert.equal(updateGroupPlayback(room,9100),false);
+  friend.stream=true;
+  report(friend,{pictureInPicture:false,version:'v1',waiting:true,bufferAhead:0,at:9150});
+  assert.equal(updateGroupPlayback(room,9150),true);
+  assert.equal(room.playback.phase,'buffering');
+});
+test('PiP не отменяет ожидание ведущего и не переносится на новый фильм',()=>{
+  const {room,host,friend,report}=setup();
+  room.video={version:'v2'};
+  report(host,{pictureInPicture:true,version:'v2',waiting:true});
+  report(friend);
+  assert.equal(updateGroupPlayback(room,1000),false);
+  report(host);
+  report(friend,{pictureInPicture:true,version:'v1',waiting:true});
+  assert.equal(updateGroupPlayback(room,1000),false);
 });

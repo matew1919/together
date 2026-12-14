@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFile} from 'node:fs/promises';
 const source=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
-const rtc=source.slice(source.indexOf('function summarizeCandidate('),source.indexOf('async function connectionReport()'))+source.slice(source.indexOf('function makePeer(id)'),source.indexOf('\nfunction deviceError('));
+const rtc=source.slice(source.indexOf('function summarizeCandidate('),source.indexOf('async function connectionReport()'))+source.slice(source.indexOf('function outgoingMedia()'),source.indexOf('\nfunction deviceError('));
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 class Stream {getTracks(){return [];}getVideoTracks(){return [];}addTrack(){}removeTrack(){}}
 class Peer {
@@ -53,4 +53,14 @@ test('запоздалое начало стрима не отменяет ос�
   assert.equal(peer.pendingScreen.screenRevision,4);
   await c.signal('a',{screenAck:4});
   assert.equal(peer.pendingScreen,null);
+});
+
+test('позднее сообщение о включении камеры не скрывает аватар после выключения',async()=>{
+  const c=client('z',()=>{}),peer=c.makePeer('a');
+  await c.signal('a',{screenActive:false,screenRevision:5,cameraActive:true});
+  assert.equal(peer.cameraActive,true);
+  await c.signal('a',{screenActive:false,screenRevision:6,cameraActive:false});
+  await c.signal('a',{screenActive:false,screenRevision:5,cameraActive:true});
+  await c.signal('a',{hello:true,screenActive:false,cameraActive:true});
+  assert.equal(peer.cameraActive,false);
 });

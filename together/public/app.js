@@ -3,10 +3,13 @@ const $=id=>document.getElementById(id),movie=$('movie'),peers=new Map(),cards=n
 let session,room,config,events,version,upload,toastTimer,connected=false,joining=false;
 let requestedRoom=new URLSearchParams(location.search).get('room');
 const watchPositions=new Map();
-let isScrubbing=false;
+let isScrubbing=false,mutedForAutoplay=false,viewChange;
+const iphone=/iPhone|iPod/i.test(navigator.userAgent)||navigator.platform==='iPhone';
+const nativeHls=iphone&&!!movie.canPlayType('application/vnd.apple.mpegurl');
+const smallPlayer=matchMedia('(max-width: 700px), (pointer: coarse)');
 let autoplayBlocked=false,unlocking=false,playAttempt=null,startTimer,clockOffset=0;
 let playbackWrite=Promise.resolve(),pendingSeek,watchTimer,watchBusy=false,watchAgain=false;
-let reconnectTimer,reconnectReason,lastRoomEvent,heldPlayback,mediaWaiting=false,mediaRetry,mediaRetryCount=0,mediaSource;
+let reconnectTimer,reconnectReason,lastRoomEvent,heldPlayback,frameRecovery=null,mediaRetry,mediaRetryCount=0,mediaSource;
 let streamPlayer=null,streamCatalog=null,currentStream=null,playedVersion,qualityPreference='auto',streamWatchdog,sourceLoading=false,sourceFailed=false;
 const unavailableVariants=new Set();
 const screenCards=new Map();
@@ -23,7 +26,8 @@ function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTi
 const endpoint=action=>`/api/rooms/${encodeURIComponent(session.room)}/${action}`;
 async function api(url,data,auth=true) {
   const current=auth?session:null;
-  const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...(current?{Authorization:'Bearer '+current.token,'X-Library-Key':libraryKey}:{})},body:JSON.stringify(data),signal:AbortSignal.timeout(10000)});
+  const timeout=data?.action==='search'&&url.endsWith('/youtube')||data?.action==='formats'||data?.action==='start'&&data?.quality?90000:data?.source==='libria'?(data.action==='select'?56000:19000):10000;
+  const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',...(current?{Authorization:'Bearer '+current.token,'X-Library-Key':libraryKey}:{})},body:JSON.stringify(data),signal:AbortSignal.timeout(timeout)});
   if(!response.ok) {
     if(response.status===401&&current&&session===current&&connected)reconnect('watch_401');
     const body=await response.json().catch(()=>null);
@@ -37,16 +41,16 @@ async function api(url,data,auth=true) {
 const command=(action,data)=>api(endpoint(action),data);
 function time(seconds){seconds=Math.max(0,Math.floor(Number.isFinite(seconds)?seconds:0));return (seconds>=3600?Math.floor(seconds/3600)+':':'')+String(Math.floor(seconds/60)%60).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');}
 function updateTime(){
-  const duration=streamCatalog?.duration||(Number.isFinite(movie.duration)?movie.duration:0);
+  const duration=streamCatalog?.duration||room?.video?.youtubeDuration||(Number.isFinite(movie.duration)?movie.duration:0);
   const playback=room?.playback;
-  const showingTarget=playback&&(playback.phase!=='playing'||sourceLoading||movie.seeking||movie.readyState<2||movie.paused);
+  const showingTarget=playback&&(room.video?.anime||playback.phase!=='playing'||sourceLoading||movie.seeking||movie.readyState<2||movie.paused);
   const position=isScrubbing?Number($('seek').value):showingTarget
-    ?Math.min(duration||Infinity,targetPosition()):movie.currentTime||0;
+    ?Math.min(duration||Infinity,targetPosition()):(movie.currentTime||0)+(room?.video?.offset||0);
   $('time').replaceChildren(document.createTextNode(time(position)+' '));
   const span=document.createElement('span');span.textContent='/ '+time(duration);$('time').append(span);
   $('seek').max=duration||100;
   if(!isScrubbing)$('seek').value=position;
-  const active=host()?playbackIntent():!movie.paused;
+  const active=playbackIntent();
   $('play').textContent=active?'Ⅱ':'▶';$('play').setAttribute('aria-label',active?'Пауза':'Воспроизвести');
   $('played-track').style.width=(duration?Math.min(100,position/duration*100):0)+'%';
 }
@@ -75,22 +79,22 @@ function showQualities(catalog) {
   select.value=[...select.options].some(option=>option.value===chosen)?chosen:'auto';
 }
 function changeSource(target,url,hlsSource) {
-  const position=targetPosition();
+  const position=Math.max(0,targetPosition()-(room.video.offset||0));
   stopDelivery();
-  clearTimeout(originalTimer);
   clearTimeout(mediaRetry);mediaRetry=null;
   if(mediaSource?.target!==target||mediaSource?.version!==version)mediaRetryCount=0;
   mediaSource={version,target,url,hlsSource};
+  internalSeek=null;
   sourceLoading=true;
   sourceFailed=false;
-  mediaWaiting=true;
+  frameRecovery=null;
   playAttempt=null;
   movie.pause();
   destroyStreamPlayer();
   currentStream=target;
   movie.preload='auto';
   scheduleWatch();
-  if(!hlsSource||typeof Hls==='undefined'||!Hls.isSupported()) {
+  if(!hlsSource||nativeHls||typeof Hls==='undefined'||!Hls.isSupported()) {
     movie.src=url;
     movie.load();
     return;
@@ -137,7 +141,7 @@ function changeSource(target,url,hlsSource) {
     if(++recoveries>2){if(data.type===Hls.ErrorTypes.NETWORK_ERROR)retryMedia();else fallback();return;}
     if(data.type===Hls.ErrorTypes.NETWORK_ERROR) {
       if(!hls.levels.length)hls.loadSource(url);
-      else hls.startLoad(targetPosition());
+      else hls.startLoad(Math.max(0,targetPosition()-(room.video.offset||0)));
     } else if(data.type===Hls.ErrorTypes.MEDIA_ERROR)hls.recoverMediaError();
     else fallback();
   });
@@ -155,7 +159,7 @@ function retryMedia() {
   if(mediaRetry||!mediaSource||mediaSource.version!==version)return;
   const source=mediaSource;
   sourceLoading=true;
-  mediaWaiting=true;
+  frameRecovery=null;
   movie.pause();
   scheduleWatch();
   mediaRetry=setTimeout(()=>{
@@ -177,12 +181,18 @@ function loadHls() {
   document.head.append(script);
 }
 async function useQuality(choice,automatic=false) {
+  if(room?.video?.anime)return;
   if(!session||!version)return;
   if(room?.video?.live&&choice==='original')choice='auto';
-  const variantsForAudio=(streamCatalog?.variants||[]).filter(v=>choice==='auto'?!v.audio:v.id===choice);
-  const complete=variantsForAudio.filter(v=>v.ready);
+  const variantsForAudio=(streamCatalog?.variants||[]).filter(v=>choice==='auto'?!v.audio&&(!room.video.libria?.auto||room.video.libria.auto.includes(v.id)):v.id===choice);
   const ready=variantsForAudio.filter(v=>v.ready||v.partial&&v.through>targetPosition()+1);
-  if(choice==='auto'&&complete.length)ready.splice(0,ready.length,...complete);
+  // Give the aligned renditions their first segments. A fast remux of a
+  // high-bitrate original should not win the race on every guest.
+  if(choice==='auto'&&!room.video.live&&!currentStream&&targetPosition()<1){
+    const small=variantsForAudio.filter(v=>v.requested&&!v.failed&&v.id!=='source'&&v.height<=720);
+    if(small.length&&!ready.includes(small[0]))return;
+    if(small.some(v=>!ready.includes(v))&&!small[0].ready&&small[0].through<16)return;
+  }
   const optimized=ready.filter(variant=>variant.id!=='source'&&variant.height<=720);
   const variants=choice==='original'?[]:choice==='auto'?(optimized.length?optimized:ready):ready.filter(variant=>variant.id===choice);
   if(!variants.length&&choice!=='original'&&choice!=='auto') {
@@ -195,7 +205,7 @@ async function useQuality(choice,automatic=false) {
     }
     return;
   }
-  if(variants.length&&(window.MediaSource||window.ManagedMediaSource)&&typeof Hls==='undefined'&&!hlsUnavailable) {
+  if(!nativeHls&&variants.length&&(window.MediaSource||window.ManagedMediaSource)&&typeof Hls==='undefined'&&!hlsUnavailable) {
     loadHls();
     // Wait for HLS.js instead of racing it with a second file download.
     return;
@@ -205,13 +215,7 @@ async function useQuality(choice,automatic=false) {
   const target=hlsSource?(choice==='auto'?'auto:'+variants.map(v=>v.id).join(','):variants[0].id):'original';
   if(target===currentStream)return;
   if(automatic&&choice==='auto'&&room.video.live&&!hlsSource)return;
-  if(!variants.length&&choice==='auto'&&!room.video.live&&!currentStream&&streamCatalog?.status!=='failed'){
-    if(!originalTimer)originalTimer=setTimeout(()=>{
-      originalTimer=null;
-      if(version&&!currentStream&&!room.video.live)changeSource('original',originalVideoUrl(),false);
-    },4500);
-    return;
-  }
+  if(!variants.length&&choice==='auto'&&streamCatalog?.status!=='failed')return;
   if(hlsSource&&streamPlayer&&choice!=='original'){
     const levels=streamPlayer.levels;
     const selected=levels.findIndex(l=>l.url?.[0]?.split('/').at(-2)===choice);
@@ -227,7 +231,7 @@ async function useQuality(choice,automatic=false) {
     !streamCatalog.variants.some(v=>v.partial&&v.id===actualQuality()&&v.through<targetPosition()))return;
   if(hlsSource) {
     const base='hls/'+encodeURIComponent(version)+'/';
-    const manifest=choice==='auto'&&typeof Hls!=='undefined'&&Hls.isSupported()?
+    const manifest=choice==='auto'&&(room.video.libria||nativeHls&&variants.length>1||typeof Hls!=='undefined'&&Hls.isSupported())?
       'master.m3u8':variants[0].id+'/index.m3u8';
     changeSource(target,mediaUrl(base+manifest),true);
   } else if(!room.video.live)changeSource(target,originalVideoUrl(),false);
@@ -239,7 +243,7 @@ function applyCatalog(catalog,initial=false) {
   if(catalog.live){
     room.video.growing=catalog.growing;
     sourceFailed=catalog.status==='failed';
-    $('movie-detail').textContent=catalog.growing?'Файл ещё скачивается · 360p':'Скачивание завершено · 360p';
+    $('movie-detail').textContent=(room.video.offset?'Фрагмент с '+time(room.video.offset):catalog.growing?'Файл ещё скачивается':'Скачивание завершено')+' · '+(catalog.variants[0]?.height||360)+'p';
   }
   showQualities(catalog);
   refreshTracks(catalog);
@@ -282,32 +286,48 @@ function bufferWaiters() {
   const playback=room.playback;
   return room.members.filter(member=>{
     const report=watchPositions.get(member.id);
+    if(member.id!==room.host&&report?.pictureInPicture&&report.version===version)return false;
+    if(member.online&&member.id!==room.host&&report?.gestureRequired&&report.sequence===playback.sequence)return false;
     return (member.present||member.id===room.host)&&(!member.online||!report?.ready||report.sequence!==playback.sequence||Date.now()-report.receivedAt>5500);
   }).map(member=>member.id===session.id?'тебя':member.name);
 }
 function updateBufferDisplay() {
+  if(room?.video?.anime){$('buffer-overlay').classList.remove('local-wait');animePlayer.display();return;}
   const ahead=bufferedAhead(movie);
   $('buffer-health').textContent=version?'Загружено вперёд: '+time(ahead)+(streamPlayer?.bandwidthEstimate?' · '+(streamPlayer.bandwidthEstimate/1000000).toFixed(1)+' Мбит/с':''):'';
   const track=$('buffered-track');
-  const duration=streamCatalog?.duration||(Number.isFinite(movie.duration)?movie.duration:0);
+  const duration=streamCatalog?.duration||room?.video?.youtubeDuration||(Number.isFinite(movie.duration)?movie.duration:0);
   track.replaceChildren();
+  if(duration>0&&preloadPlan&&preloadPlan.version===version&&preloadPlan.end>movie.currentTime+ahead){
+    const start=movie.currentTime+ahead+(room.video.offset||0);
+    const cached=document.createElement('span');
+    cached.style.opacity='.45';
+    cached.style.left=(start/duration*100)+'%';
+    cached.style.width=(Math.min(preloadPlan.end-movie.currentTime-ahead,duration-start)/duration*100)+'%';
+    track.append(cached);
+  }
   if(duration>0)for(let i=0;i<movie.buffered.length;i++) {
     const segment=document.createElement('span');
-    segment.style.left=(movie.buffered.start(i)/duration*100)+'%';
+    segment.style.left=(((room?.video?.offset||0)+movie.buffered.start(i))/duration*100)+'%';
     segment.style.width=((movie.buffered.end(i)-movie.buffered.start(i))/duration*100)+'%';
     track.append(segment);
   }
   const phase=room?.playback.phase;
   const group=phase==='buffering';
   const localWaiting=sourceLoading||(!movie.ended&&!movie.paused&&(movie.readyState<3||movie.seeking));
-  const needsClick=connected&&playbackIntent()&&autoplayBlocked;
+  const needsClick=connected&&playbackIntent()&&(autoplayBlocked||needsFrameClick());
   $('enable-play').hidden=!version||!needsClick;
+  // A single slow frame shouldn't flash a full-screen blur. Group waits stay immediate.
+  $('buffer-overlay').classList.toggle('local-wait',connected&&!group&&!sourceLoading&&!sourceFailed&&localWaiting);
   $('buffer-overlay').hidden=!version||needsClick||(!group&&!localWaiting&&!sourceFailed);
   showReadiness(group);
   if(!connected&&session&&version){
     $('buffer-overlay').hidden=false;
     $('buffer-message').textContent='Восстанавливаем связь';
     $('buffer-description').textContent='Фильм продолжится после подключения';
+  } else if(room.video?.offset&&sourceLoading){
+    $('buffer-message').textContent='Загружаем с '+time(room.playback.position);
+    $('buffer-description').textContent='YouTube · ждём первые кадры';
   } else if(sourceFailed) {
     $('buffer-message').textContent=streamCatalog?.status==='failed'?'Не удалось открыть видео':'Готовим поток для этого файла…';
     $('buffer-description').textContent=streamCatalog?.status==='failed'?(streamCatalog.error||'Выбери другое качество или файл MP4 (H.264 + AAC).'):'';
@@ -320,13 +340,62 @@ function updateBufferDisplay() {
     $('buffer-description').textContent='';
   }
 }
+function beginViewChange(){
+  if(iphone||!version||room?.playback.phase!=='playing'||movie.paused||heldPlayback)return;
+  viewChange={version,sequence:room.playback.sequence,until:performance.now()+1200};
+}
+function changingView(){
+  return !!viewChange&&viewChange.version===version&&viewChange.sequence===room?.playback.sequence&&
+    room?.playback.phase==='playing'&&(!iphone||viewChange.source===mediaSource&&viewChange.connection===events)&&
+    (viewChange.pendingPause||performance.now()<viewChange.until);
+}
+// WebKit can deliver pause on either side of the return to inline video.
+// Keep a possible exit local until we know if the phone stayed fullscreen.
+function deferFullscreenPause(){
+  const pending={version,sequence:room.playback.sequence,source:mediaSource,connection:events,pendingPause:true};
+  viewChange=pending;
+  setTimeout(()=>{
+    if(viewChange!==pending)return;
+    const valid=changingView();
+    viewChange=null;
+    if(valid&&connected&&movie.paused&&!movie.ended&&!movie.error&&!sourceLoading&&!sourceFailed)pauseRoom();
+  },300);
+}
+function returnToInline(){
+  if(!connected||!version||room?.playback.phase!=='playing'||heldPlayback||playedVersion!==version||
+     sourceLoading||sourceFailed||movie.ended||movie.error||autoplayBlocked||unlocking||inFilmPip())return;
+  viewChange={version,sequence:room.playback.sequence,source:mediaSource,connection:events,until:performance.now()+800};
+  if(movie.paused)syncPlayback();
+}
+function updateFilmSound(){
+  $('mute').textContent=movie.muted?'⊘':'♪';
+  $('mute').setAttribute('aria-label',movie.muted?'Включить звук фильма':'Выключить звук фильма');
+  $('unmute-film').hidden=!mutedForAutoplay||!movie.muted||!version||!!room?.video.anime||autoplayBlocked;
+}
 function startPlayback() {
-  if(autoplayBlocked||playAttempt||!movie.paused||movie.ended||heldPlayback===room?.playback)return;
+  if(autoplayBlocked||playAttempt||!movie.paused||movie.ended||heldPlayback?.sequence===room?.playback.sequence)return;
+  if(viewChange?.pendingPause&&changingView())return;
+  const source=mediaSource,sequence=room.playback.sequence;
+  const current=()=>playAttempt===attempt&&source===mediaSource&&connected&&
+    room?.playback.sequence===sequence&&room.playback.phase==='playing'&&!unlocking;
   const attempt=movie.play();
   playAttempt=attempt;
-  attempt.catch(error=>{
-    if(playAttempt!==attempt)return;
-    if(error.name==='NotAllowedError')autoplayBlocked=true;
+  attempt.catch(async error=>{
+    if(!current()||error.name!=='NotAllowedError')return;
+    if(!movie.muted){
+      movie.muted=true;
+      mutedForAutoplay=true;
+      updateFilmSound();
+      try{await movie.play();return;}
+      catch(retry){
+        if(!current()||retry.name!=='NotAllowedError')return;
+      }
+    }
+    // Some mobile browsers disallow even muted inline video. Only then
+    // show a local start button. The rest of the room keeps playing.
+    autoplayBlocked=true;
+    if(mutedForAutoplay){movie.muted=false;mutedForAutoplay=false;}
+    updateFilmSound();
   }).finally(()=>{
     if(playAttempt!==attempt)return;
     playAttempt=null;
@@ -334,26 +403,50 @@ function startPlayback() {
     scheduleWatch();
   });
 }
+let lastDriftSeek,internalSeek;
+function moveFilmClock(target){
+  internalSeek={version,target};
+  movie.currentTime=target;
+}
 function syncPlayback(force=false) {
   clearTimeout(startTimer);
   if(!version||!room)return;
+  if(room.video?.anime){animePlayer.sync();updateTime();return;}
   if(sourceLoading||movie.readyState===0||unlocking){updateTime();return;}
   if(!connected){if(!movie.paused)movie.pause();return;}
   const {phase,at,rate=1}=room.playback;
-  movie.defaultPlaybackRate=rate;
-  if(movie.playbackRate!==rate)movie.playbackRate=rate;
+  if(movie.defaultPlaybackRate!==rate)movie.defaultPlaybackRate=rate;
   $('rate').value=String(rate);
   const now=serverNow();
   const delay=at-now;
 
-  const target=Math.min(streamCatalog?.duration||movie.duration||Infinity,targetPosition(now));
+  const target=Math.max(0,Math.min(streamCatalog?.duration||movie.duration||Infinity,targetPosition(now))-(room.video?.offset||0));
   const playing=connected&&phase==='playing'&&delay<=0;
+  if(playing&&autoplayBlocked&&!force){updateTime();return;}
   if(!playing) {
     if(!movie.paused)movie.pause();
     if(connected&&phase==='playing')startTimer=setTimeout(syncPlayback,delay);
   }
-  const drift=Math.abs(movie.currentTime-target);
-  if((force||!movie.seeking)&&drift>(force||!playing?0.12:0.35)&&(!playing||force||movie.readyState>=3))movie.currentTime=target;
+  const error=target-movie.currentTime;
+  const drift=Math.abs(error);
+  let speed=rate;
+  if(!playing||force){
+    // Room commands and a new source still position the player immediately.
+    lastDriftSeek=null;
+    if((force||!movie.seeking)&&drift>.12)moveFilmClock(target);
+  }else if(!movie.seeking&&!movie.ended&&movie.readyState>=3){
+    // Seeking flushes decoded frames. On a slow decoder the next tick would
+    // measure that cost as new drift and trigger another seek every second.
+    const tick=performance.now();
+    if(drift>1.25*rate&&(!lastDriftSeek||lastDriftSeek.version!==version||tick-lastDriftSeek.at>=6000)){
+      lastDriftSeek={version,at:tick};
+      moveFilmClock(target);
+    }else if(!movie.paused){
+      const catchingUp=(movie.playbackRate-rate)*error>0;
+      if(drift>(catchingUp ? .05 : .15)*rate)speed=rate*(error>0?1.04:.96);
+    }
+  }
+  if(Math.abs(movie.playbackRate-speed)>.0001)movie.playbackRate=speed;
   if(playing&&!movie.seeking)startPlayback();
   updateTime();
 }
@@ -367,16 +460,30 @@ function receivePlayback(next) {
   scheduleWatch();
 }
 function writePlayback(action,position,sequence,rate) {
-  if(!host()||!version||!connected)return;
-  const expectedSession=session,expectedVersion=version;
+  const allowed=()=>host()||action==='play'||action==='pause';
+  if(!allowed()||!version||!connected)return;
+  if(!host())sequence=room.playback.sequence;
+  const expectedSession=session,expectedVersion=version,expectedKey=room.video?.key;
   return playbackWrite=playbackWrite.catch(()=>{}).then(async()=>{
-    if(!host()||session!==expectedSession||version!==expectedVersion)return;
-    const playback=await command('playback',{action,position,sequence,rate,version:expectedVersion});
+    const sameSeek=action==='seek'&&room?.video?.youtubeDuration&&room.video.key===expectedKey;
+    if(!connected||!allowed()||session!==expectedSession||version!==expectedVersion&&!sameSeek)return;
+    const playback=await command('playback',{action,position,sequence,rate,version});
     if(session===expectedSession)receivePlayback(playback);
   }).catch(error=>toast(error.message));
 }
+function pauseRoom(){
+  if(!version||!connected||!playbackIntent()||heldPlayback===room.playback)return;
+  viewChange=null;
+  heldPlayback=room.playback;
+  writePlayback('pause').finally(()=>{
+    heldPlayback=null;
+    scheduleWatch();
+  });
+}
 function requestPlayPause() {
-  if(playbackIntent())writePlayback('pause');
+  if(playbackIntent())pauseRoom();
+  else if(!host())writePlayback('play');
+  else if(room.video?.anime)writePlayback('play',targetPosition()>=streamCatalog.duration-.1?0:undefined);
   else writePlayback('play',!room.video?.growing&&(movie.ended||movie.currentTime>=movie.duration-0.08)?0:undefined);
 }
 function seekTo(position) {
@@ -406,7 +513,9 @@ function renderHostSelector() {
     selector.append(option);
   }
   const owner=room?.members.find(m=>m.id===room.host);
-  $('claim-host').hidden=!connected||!owner||owner.online||owner.present||host();
+  $('host-portrait').hidden=!owner;
+  if(owner)renderAvatar($('host-portrait'),owner);
+  $('claim-host').hidden=!connected||owner?.online||owner?.present||host();
   selector.value=room?.host||'';
   selector.disabled=!host()||!connected;
 }
@@ -416,12 +525,22 @@ async function transferHost(id) {
   try{await command('host',{id});}catch(error){toast(error.message);renderHostSelector();}
 }
 function access() {
-  for(const key of ['play','back','seek','rate'])$(key).disabled=!host()||!version||!connected;
+  $('play').disabled=!version||!connected;
+  for(const key of ['back','seek','rate'])$(key).disabled=!host()||!version||!connected;
   for(const key of ['pick','replace'])$(key).disabled=!host()||!connected||!!upload;
+  renderYoutube();
+  watchlistUI.access();
+  $('anime-open').hidden=!host();
+  $('anime-open').disabled=!host()||!connected||!!upload;
+  if(!host()&&$('anime').open)$('anime').close();
+  if(room?.video?.anime)updateAnimeRate();
   $('pick').hidden=!host();
   $('replace').hidden=!host()||!version;
   $('empty-copy').textContent=host()?'Выбери сохранённое видео или добавь файл с компьютера.':'Ведущий выбирает видео.';
-  $('sync-status').textContent=host()?'Ты управляешь плеером':'Плеер синхронизирован с ведущим';
+  $('sync-status').textContent=host()?'Ты управляешь плеером':'Пуск и пауза для всех · перемотка у ведущего';
+}
+function resetMovieDetails(){
+  $('movie-name').textContent='Твой следующий любимый фильм';$('movie-detail').textContent='Добавь видео, а мы позаботимся о синхронизации';
 }
 function state(next,reconnected=false) {
   const previousMembers=room?.members||[];
@@ -438,10 +557,15 @@ function state(next,reconnected=false) {
   if(changed) {
     stopDelivery();
     resetTracks();
+    unmountAnime();
+    autoplayBlocked=false;
     clearTimeout(mediaRetry);mediaRetry=null;mediaSource=null;
-    mediaWaiting=false;heldPlayback=null;
+    frameRecovery=null;heldPlayback=null;
     destroyStreamPlayer();
     version=nextVersion;
+    viewChange=null;
+    updateCinema();
+    updateFilmSound();
     unavailableVariants.clear();
     $('movie-tools').hidden=!version;
     streamCatalog=null;
@@ -458,9 +582,14 @@ function state(next,reconnected=false) {
     $('screen').classList.toggle('has-video',!!version);
     $('empty').hidden=!!version;
     showQualities(null);
-    if(version) {
+    if(!version){
+      resetMovieDetails();
+    }else if(room.video.anime){
       $('movie-name').textContent=room.video.name;
-      $('movie-detail').textContent=fileSize(room.video.size);
+      mountAnime(room.video.anime);
+    }else if(version) {
+      $('movie-name').textContent=room.video.name;
+      $('movie-detail').textContent=room.video.libria?'AniLibria · поток с компьютера хоста':fileSize(room.video.size);
       const expected=version;
       loadCatalog().catch(()=>{}).finally(()=>{
         if(version===expected&&!currentStream)useQuality('auto',true);
@@ -516,6 +645,7 @@ function refreshParticipantDrawer() {
 function closeScreenFullscreen() {
   const tile=expandedScreen;
   if(!tile)return;
+  beginViewChange();
   if(tile.classList.contains('screen-fullscreen-fallback')) {
     tile.classList.remove('screen-fullscreen-fallback');
     const parent=screenReturn?.parent?.isConnected?screenReturn.parent:$('people');
@@ -529,9 +659,17 @@ function closeScreenFullscreen() {
 }
 async function openScreenFullscreen(tile) {
   if(expandedScreen===tile){closeScreenFullscreen();return;}
+  beginViewChange();
   closeScreenFullscreen();expandedScreen=tile;
-  try {await tile.requestFullscreen();}
-  catch {
+  try {
+    await tile.requestFullscreen();
+    // A second F or the end of sharing can arrive before fullscreen resolves.
+    if(expandedScreen!==tile||!tile.isConnected){
+      if(document.fullscreenElement===tile)await document.exitFullscreen().catch(()=>{});
+      return;
+    }
+  }catch {
+    if(expandedScreen!==tile||!tile.isConnected)return;
     if(document.fullscreenElement)await document.exitFullscreen().catch(()=>{});
     if(expandedScreen!==tile||!tile.isConnected)return;
     screenReturn={parent:tile.parentElement,next:tile.nextSibling};
@@ -558,9 +696,17 @@ function renderCallLayout() {
     tile.querySelector('.focus-tile')?.setAttribute('aria-pressed',String(callView&&tile===focusedTile));
   }
 }
+function updateCinema(){
+  const compact=callView&&smallPlayer.matches&&!!version;
+  $('cinema').hidden=callView&&!compact;
+  $('cinema').classList.toggle('compact-film',compact);
+}
+smallPlayer.addEventListener('change',()=>{beginViewChange();updateCinema();});
+window.addEventListener('orientationchange',beginViewChange);
 function setCallView(on) {
+  beginViewChange();
   callView=on;
-  $('cinema').hidden=on;
+  updateCinema();
   $('call-stage').hidden=!on;
   $('movie-mode').setAttribute('aria-pressed',String(!on));
   $('call-mode').setAttribute('aria-pressed',String(on));
@@ -648,16 +794,10 @@ function attach(id, stream) {
   const card = cards.get(id);
   if (!card || !stream) return;
   const video = card.querySelector('video');
-  const videoTracks = stream.getVideoTracks().filter(track => track.readyState === 'live');
-  const videoKey = videoTracks.map(track => track.id).join(',');
-  // Keep camera playback inaudible so browser autoplay policies cannot block it.
-  video.muted = true;
-  if (video.dataset.tracks !== videoKey) {
-    video.dataset.tracks = videoKey;
-    video.srcObject = new MediaStream(videoTracks);
-  }
-  video.hidden = !videoTracks.some(track => track.enabled && !track.muted);
-  if (videoTracks.length) video.play().catch(() => {});
+  // The receiving transceiver can stay live after replaceTrack(null).
+  const active=id===session.id||peers.get(id)?.cameraActive!==false;
+  const track=active&&stream.getVideoTracks().find(t=>t.readyState==='live'&&t.enabled&&!t.muted);
+  bindCamera(video,track);
   if(id!==session.id)bindCallAudio(card,stream);
   refreshCameraWindow();
   renderStage();
@@ -675,8 +815,9 @@ function refreshCameraWindow() {
   const visible=new Set();
   for(const [id,card] of cards) {
     const source=card.querySelector('video');
-    const track=source.srcObject?.getVideoTracks().find(track=>track.readyState==='live'&&track.enabled&&!track.muted);
-    if(source.hidden||!track)continue;
+    const track=!source.hidden&&source.srcObject?.getVideoTracks().find(t=>t.readyState==='live'&&t.enabled&&!t.muted);
+    const portrait=card.querySelector('.avatar img');
+    if(!track&&(!portrait||card.classList.contains('away')))continue;
     visible.add(id);
     let tile=cameraWindowCards.get(id);
     if(!tile) {
@@ -685,16 +826,25 @@ function refreshCameraWindow() {
       const video=cameraWindow.document.createElement('video');
       video.autoplay=true;video.playsInline=true;video.muted=true;
       const label=cameraWindow.document.createElement('span');
-      tile.append(video,label);
+      tile.append(cameraWindow.document.createElement('b'),video,label);
       cameraWindowGrid.append(tile);
       cameraWindowCards.set(id,tile);
     }
     const video=tile.querySelector('video');
     tile.querySelector('span').textContent=card.querySelector('.person-name').textContent;
-    if(video.dataset.track!==track.id) {
-      video.dataset.track=track.id;
-      video.srcObject=new MediaStream([track]);
-      video.play().catch(()=>{});
+    const avatar=tile.querySelector('b');
+    video.hidden=!track;
+    avatar.hidden=!!track;
+    if(!track&&avatar.dataset.src!==portrait.src){
+      const image=portrait.cloneNode();
+      image.src=portrait.src;
+      avatar.replaceChildren(image);
+      avatar.dataset.src=portrait.src;
+    }
+    if(video.dataset.track!==(track?.id||'')) {
+      video.dataset.track=track?.id||'';
+      video.srcObject=track?new MediaStream([track]):null;
+      if(track)video.play().catch(()=>{});
     }
   }
   for(const [id,tile] of cameraWindowCards)if(!visible.has(id)) {
@@ -726,9 +876,11 @@ async function toggleCameraWindow() {
     popup.addEventListener('pagehide',()=>{if(cameraWindow===popup)closeCameraWindow();},{once:true});
     const doc=popup.document;
     doc.title='Together — камеры';
-    const style=doc.createElement('link');
-    style.rel='stylesheet';style.href=new URL('/style.css',location.href).href;
-    doc.head.append(style);
+    for(const file of ['/style.css','/room.css']){
+      const style=doc.createElement('link');
+      style.rel='stylesheet';style.href=new URL(file,location.href).href;
+      doc.head.append(style);
+    }
     doc.body.className='camera-window-view';
     cameraWindowGrid=doc.createElement('div');
     cameraWindowGrid.className='camera-window-grid';
@@ -763,7 +915,9 @@ async function connectionReport() {
     callMuted,
     screenCapture:displayCapture?{surface:displayCapture.getVideoTracks()[0]?.getSettings().displaySurface||null,
       audio:displayCapture.getAudioTracks().length>0}:null,
-    player:{quality:qualityPreference,mode:currentStream,readyState:movie.readyState,networkState:movie.networkState,position:movie.currentTime,duration:Number.isFinite(movie.duration)?movie.duration:null,bufferAhead:bufferedAhead(movie),error:movie.error?{code:movie.error.code,message:movie.error.message}:null},
+    player:animePlayer?{mode:'aksor',...animePlayer.report()}:{quality:qualityPreference,mode:currentStream,readyState:movie.readyState,networkState:movie.networkState,
+      position:movie.currentTime+(room.video?.offset||0),rate:movie.playbackRate,driftMs:version?Math.round((targetPosition()-(room.video?.offset||0)-movie.currentTime)*1000):null,
+      duration:Number.isFinite(movie.duration)?movie.duration:null,bufferAhead:bufferedAhead(movie),error:movie.error?{code:movie.error.code,message:movie.error.message}:null},
     localDevices:media.getTracks().map(track => ({kind:track.kind,enabled:track.enabled,muted:track.muted,state:track.readyState})),
     peers:[]
   };
@@ -819,12 +973,75 @@ async function refreshPeerStatus(id, peer) {
   } catch {peerStatus(id, 'Связь есть');}
 }
 
-function renderPeople(){const ids=new Set(room.members.map(m=>m.id));for(const [id,card]of cards)if(!ids.has(id)){cards.delete(id);removeTile(card);}if(!cards.size)$('people').replaceChildren();for(const member of room.members){let card=cards.get(member.id);if(!card){card=document.createElement('div');card.className='person';const avatar=document.createElement('span');avatar.className='avatar';const video=document.createElement('video');video.autoplay=true;video.playsInline=true;video.hidden=true;video.muted=member.id===session.id;if(video.muted)video.className='self';const name=document.createElement('span');name.className='person-name';const badge=document.createElement('span');badge.className='host-badge';badge.textContent='ВЕДУЩИЙ';const give=document.createElement('button');give.className='give-host';give.textContent='♔';give.title='Передать управление';give.onclick=()=>transferHost(member.id);const timestamp=document.createElement('span');timestamp.className='person-time';timestamp.setAttribute('aria-label','Позиция просмотра');card.append(avatar,video,name,badge,give,timestamp);addFocusButton(card,'Показать камеру участника '+member.name);cards.set(member.id,card);$('people').append(card);}card.querySelector('.avatar').textContent=member.name.slice(0,2).toUpperCase();card.querySelector('.person-name').textContent=member.name+(member.id===session.id?' · ты':'');card.querySelector('.host-badge').hidden=room.host!==member.id;card.querySelector('.give-host').hidden=!host()||member.id===session.id;attach(member.id,member.id===session.id?media:peers.get(member.id)?.stream);updateParticipantTime(member.id);}}
+function createParticipant(id){
+  const self=id===session.id;
+  const card=document.createElement('div');
+  card.className='person';
+  const avatar=document.createElement('span');
+  avatar.className='avatar';
+  const video=document.createElement('video');
+  video.autoplay=true;video.playsInline=true;video.hidden=true;video.muted=true;
+  if(self)video.className='self';
+  const name=document.createElement(self?'button':'span');
+  name.className='person-name';
+  if(self){
+    name.type='button';
+    name.title='Сменить имя и аватарку';
+    name.onclick=editProfile;
+  }
+  const badge=document.createElement('span');
+  badge.className='host-badge';badge.textContent='ВЕДУЩИЙ';
+  const give=document.createElement('button');
+  give.className='give-host';give.textContent='♔';give.title='Передать управление';
+  give.onclick=()=>transferHost(id);
+  const kick=document.createElement('button');
+  kick.className='kick-member';kick.textContent='×';kick.title='Удалить из комнаты';
+  kick.onclick=()=>{
+    if(host()&&confirm('Удалить участника «'+name.textContent+'» из комнаты?'))
+      command('kick',{id}).catch(e=>toast(e.message));
+  };
+  const timestamp=document.createElement('span');
+  timestamp.className='person-time';timestamp.setAttribute('aria-label','Позиция просмотра');
+  card.append(avatar,video,name,badge,give,kick,timestamp);
+  addFocusButton(card,'Показать камеру');
+  cards.set(id,card);
+  $('people').append(card);
+  return card;
+}
+function renderPeople(){
+  if($('profile').open)updatePortraitAvailability();
+  const ids=new Set(room.members.map(m=>m.id));
+  for(const [id,card] of cards)if(!ids.has(id)){cards.delete(id);removeTile(card);}
+  if(!cards.size)$('people').replaceChildren();
+  for(const member of room.members){
+    const {id,name}=member,self=id===session.id;
+    const card=cards.get(id)||createParticipant(id);
+    renderAvatar(card.querySelector('.avatar'),member);
+    card.querySelector('.person-name').textContent=name+(self?' · ты':'');
+    card.querySelector('.host-badge').hidden=room.host!==id;
+    card.querySelector('.kick-member').setAttribute('aria-label','Удалить из комнаты · '+name);
+    card.querySelector('.kick-member').hidden=card.querySelector('.give-host').hidden=!host()||self;
+    card.dataset.focusLabel='Показать камеру участника '+name;
+    card.querySelector('.focus-tile').setAttribute('aria-label',card.dataset.focusLabel);
+    const screen=screenCards.get(id);
+    if(screen){
+      screen.querySelector('.screen-name').textContent='Экран · '+name;
+      screen.dataset.focusLabel='Показать экран участника '+name;
+      screen.querySelector('.focus-tile').setAttribute('aria-label',screen.dataset.focusLabel);
+    }
+    attach(id,self?media:peers.get(id)?.stream);
+    updateParticipantTime(id);
+  }
+}
 function updateParticipantTime(id) {
   const label=cards.get(id)?.querySelector('.person-time');
   if(!label)return;
   if(!version){label.textContent='Видео не выбрано';return;}
-  const value=id===session?.id?{version,position:movie.currentTime||0,paused:movie.paused,waiting:movie.readyState<3,receivedAt:Date.now()}:watchPositions.get(id);
+  let value=watchPositions.get(id);
+  if(id===session?.id){
+    const local=room?.video?.anime?animePlayer.report():{position:(movie.currentTime||0)+(room.video?.offset||0),paused:movie.paused,waiting:movie.readyState<3};
+    value={version,...local,receivedAt:Date.now()};
+  }
   if(!value || Date.now()-value.receivedAt>10000){label.textContent='— · нет данных';return;}
   if(value.version!==version){label.textContent='Ждёт видео';return;}
   label.textContent=time(value.position)+' · '+(value.waiting?'загрузка':value.paused?'пауза':'смотрит');
@@ -840,17 +1057,54 @@ function filmEnded(){
   const quality=actualQuality();
   return !streamCatalog?.variants.some(v=>v.id===quality&&v.partial);
 }
+// A queued 'waiting' event can arrive after canplay. Read the element's
+// current state on each report instead of latching either of those events.
+function needsFrameClick(){
+  return frameRecovery?.sequence===room?.playback.sequence&&!!frameRecovery?.ask&&movie.readyState<3&&!movie.seeking;
+}
+function recoverBufferedFrame(duration,now){
+  const {phase,sequence,position,rate}=room.playback;
+  if(phase!=='buffering'||!movie.paused||movie.ended||movie.readyState>=3||sourceLoading||sourceFailed||movie.error){
+    frameRecovery=null;
+    return;
+  }
+  if(unlocking||autoplayBlocked||movie.seeking||!movie.readyState||!duration)return;
+  const need=Math.min(5*(rate||1),room.video.growing?Infinity:duration-position);
+  const local=position-(room.video.offset||0);
+  if(need<=0||Math.abs(movie.currentTime-local)>.4||bufferedAhead(movie,local)<need-.2)return;
+  if(frameRecovery?.sequence!==sequence)frameRecovery={sequence,since:now};
+  const elapsed=now-frameRecovery.since;
+  if(elapsed>=1200&&!frameRecovery.nudged){
+    // Some demuxers have audio at zero but the first video frame starts
+    // slightly later. Seek locally once, inside the sync tolerance.
+    frameRecovery.nudged=true;
+    const next=local+.08;
+    if(next+(room.video.offset||0)<duration&&bufferedAhead(movie,next)>.1){
+      try{movie.currentTime=next;}catch{}
+    }
+  }
+  if(elapsed>=5000)frameRecovery.ask=true;
+}
 async function shareWatchPosition() {
   watchTimer=null;
   if(!session||!version||!connected)return;
+  // Do not race a real pause command with an automatic buffering report.
+  if(heldPlayback?.sequence===room.playback.sequence)return;
+  if(changingView()&&!room.video.anime&&!autoplayBlocked&&!sourceFailed&&!sourceLoading&&
+      !movie.ended&&(movie.paused||movie.seeking||movie.readyState<3)){
+    scheduleWatch();
+    return;
+  }
   watchBusy=true;
   // A lost end notification is repeated in watch until the room advances or pauses.
   const ended=filmEnded();
-  const duration=ended?movie.duration:streamCatalog?.duration||(Number.isFinite(movie.duration)?movie.duration:0);
-  const watch={
-    version,sequence:room.playback.sequence,position:movie.currentTime||0,duration,ended,
-    paused:movie.paused,waiting:!!(room.video.growing&&movie.ended)||!duration||sourceLoading||sourceFailed||unlocking||movie.seeking||(!movie.ended&&(mediaWaiting||movie.readyState<3)),
-    blocked:autoplayBlocked,bufferAhead:bufferedAhead(movie),switching:sourceLoading,seeking:movie.seeking,
+  const duration=ended?movie.duration+(room.video.offset||0):streamCatalog?.duration||room.video.youtubeDuration||(Number.isFinite(movie.duration)?movie.duration:0);
+  if(!room.video.anime)recoverBufferedFrame(duration,performance.now());
+  const watch=room.video.anime?{version,sequence:room.playback.sequence,...animePlayer.report()}:{
+    version,sequence:room.playback.sequence,position:(movie.currentTime||0)+(room.video.offset||0),duration,ended,
+    paused:movie.paused,waiting:!!(room.video.growing&&movie.ended)||!duration||sourceLoading||sourceFailed||unlocking||movie.seeking||(!movie.ended&&movie.readyState<3),
+    pictureInPicture:inFilmPip(),readyState:movie.readyState,nudged:!!frameRecovery?.nudged,unlocking,
+    blocked:autoplayBlocked||needsFrameClick(),gestureRequired:autoplayBlocked,bufferAhead:bufferedAhead(movie),switching:sourceLoading,seeking:movie.seeking,
     failed:sourceFailed,quality:actualQuality(),mbps:streamPlayer?.bandwidthEstimate/1e6
   };
   const current=session,eventStream=events;
@@ -865,6 +1119,12 @@ async function shareWatchPosition() {
     watchBusy=false;
     if(watchAgain){watchAgain=false;scheduleWatch();}
   }
+}
+function removedFromRoom(){
+  if(session)blockAutoJoin(session.room);
+  leaveRoom(true);
+  $('welcome-title').textContent='Ты вышел из комнаты';
+  $('welcome-copy').textContent='Ведущий удалил тебя из комнаты. Автоподключение остановлено.';
 }
 async function leaveRoom(replaced=false) {
   if(!session)return;
@@ -883,11 +1143,21 @@ async function leaveRoom(replaced=false) {
   if(micTestUrl)URL.revokeObjectURL(micTestUrl);
   micTestUrl=null;
   if($('library').open)$('library').close();
+  if($('profile').open)$('profile').close();
+  $('watchlist').close();
+  $('edit-profile').hidden=true;
+  $('name').value=storedProfile()?.name||'';
+  resetYoutube();
+  if($('anime').open)$('anime').close();
+  unmountAnime();
   const leaveUrl=endpoint('leave');
   upload?.abort();
   clearTimeout(reconnectTimer);reconnectTimer=null;reconnectReason=null;clearTimeout(mediaRetry);mediaRetry=null;
   events?.close();events=null;
+  $('connection').disabled=true;
   connected=false;session=null;room=null;version=null;autoplayBlocked=false;playAttempt=null;
+  heldPlayback=null;viewChange=null;
+  if(mutedForAutoplay)setFilmMuted(false);
   clearTimeout(startTimer);clearTimeout(watchTimer);watchTimer=null;watchAgain=false;
   for(const peer of peers.values())peer.pc.close();peers.clear();
   if(displayCapture){for(const track of displayCapture.getTracks())track.stop();displayCapture=null;}
@@ -900,14 +1170,14 @@ async function leaveRoom(replaced=false) {
   cards.clear();watchPositions.clear();
   $('screen').classList.remove('has-video');$('empty').hidden=false;$('enable-play').hidden=true;
   $('count').textContent='0';$('connection').textContent='НЕ В СЕТИ';$('room-label').textContent='Личная комната';
-  $('movie-name').textContent='Твой следующий любимый фильм';$('movie-detail').textContent='Добавь видео, а мы позаботимся о синхронизации';
+  resetMovieDetails();
   $('people').replaceChildren();$('messages').replaceChildren();$('chat-input').value='';
   $('invite').disabled=true;$('leave-room').hidden=true;$('enable-audio').hidden=true;
   for(const key of ['mic','camera','camera-window','call-mode','share-screen','share-audio','mute-call','mic-processing','mic-test','chat-input','send'])$(key).disabled=true;
   for(const key of ['mic','camera']){$(key).classList.remove('on');$(key).querySelector('i').textContent='выкл.';$(key).setAttribute('aria-pressed','false');}
   $('call-note').textContent='Ты вышел из комнаты. Камера и микрофон выключены.';
   requestedRoom=null;history.replaceState(null,'','/');
-  $('welcome-title').textContent='Твой вечер начинается здесь.';$('welcome-copy').textContent='Ты вышел из комнаты. Можно создать новую или зайти снова по приглашению.';$('join-button').textContent='Создать комнату ↗';
+  $('welcome-title').textContent='Твой вечер начинается здесь.';$('welcome-copy').textContent='Ты вышел из комнаты. Можно создать новую или зайти снова по приглашению.';updateJoinButton();
   access();updateTime();$('welcome').showModal();
   updateQueue();$('movie-tools').hidden=true;
   if(replaced)return;
@@ -926,6 +1196,7 @@ function connect() {
   const source=new EventSource(mediaUrl('events')+'&page='+pageIdentity);
   events=source;
   lastRoomEvent=Date.now();
+  source.addEventListener('kicked',()=>{if(events===source)removedFromRoom();});
   source.addEventListener('replaced',()=>{
     if(events!==source)return;
     leaveRoom(true);
@@ -946,18 +1217,38 @@ function connect() {
     state(next,reconnected);
     if(reconnected) {
       repairCalls();
-      if(reloadMedia){
+      if(reloadMedia&&!room.video?.anime){
         // A restarted process starts a fresh catalog revision counter.
         if(streamCatalog)streamCatalog.revision=-1;
         loadCatalog().catch(()=>{});
         if((sourceFailed||movie.error)&&!sourceLoading)retryMedia();
       }
-      announceScreen(!!displayCapture);
+      announceMedia();
       syncClock().then(()=>syncPlayback());
       if(reconnectReason){command('clientevent',{reason:reconnectReason}).catch(()=>{});reconnectReason=null;}
     }
   });
   source.addEventListener('playback',event=>{if(events===source)receivePlayback(JSON.parse(event.data));});
+  source.addEventListener('suggestion',()=>{
+    if(events===source&&config.localSourceOwner)watchlistUI.suggestion();
+  });
+  source.addEventListener('youtubeSeekError',()=>{
+    if(events===source)toast('Не удалось загрузить фрагмент. Вернулись к доступной части ролика.');
+  });
+  source.addEventListener('youtubeSaved',event=>{
+    if(events!==source||!room||!host())return;
+    const {name,target}=JSON.parse(event.data);
+    if(target==='library')toast('Сохранено на 3 дня · '+name);
+    if($('library').open)openLibrary();
+  });
+  source.addEventListener('youtubeExpired',()=>{
+    if(events===source)toast('Прошло 3 дня. Копия ролика YouTube удалена.');
+  });
+  source.addEventListener('youtube',event=>{
+    if(events!==source||!room)return;
+    room.youtube=JSON.parse(event.data);
+    renderYoutube();
+  });
   source.addEventListener('media',event=>{if(events===source)applyCatalog(JSON.parse(event.data));});
   source.addEventListener('watch',event=>{
     if(events!==source)return;
@@ -992,32 +1283,44 @@ function connect() {
   });
 }
 function savedSession(roomId) {try{return JSON.parse(sessionStorage.getItem('together-session:'+roomId)||'null');}catch{return null;}}
-function rememberSession(value,name){try{sessionStorage.setItem('together-session:'+value.room,JSON.stringify({...value,name}));}catch{}}
 function forgetSession(roomId){try{sessionStorage.removeItem('together-session:'+roomId);}catch{}}
 async function enter(e){
-  e.preventDefault();if(joining||session)return;
-  clearTimeout(retryJoin);joining=true;$('join-button').disabled=true;
+  e?.preventDefault();if(joining||session)return;
+  clearTimeout(retryJoin);
+  joining=true;
+  $('join-button').disabled=$('name').disabled=true;
+  updateJoinButton();
   try {
     const old=requestedRoom?savedSession(requestedRoom):null;
-    const name=($('name').value||old?.name||'').trim();if(!name)throw new Error('Введи своё имя');
-    try{localStorage.setItem('together-name',name);}catch{}
+    const name=$('name').value.trim();
+    const profile=joinProfile(name,old);
     config=await fetch('/api/config',{signal:AbortSignal.timeout(12000)}).then(r=>{
       if(!r.ok)throw new TypeError('Не удалось подключиться к серверу');
       return r.json();
     });
     if(requestedRoom){
       const joinUrl='/api/rooms/'+encodeURIComponent(requestedRoom)+'/join';
-      const previous=old||savedReturn(requestedRoom,name);
+      const previous=old||(name?savedReturn(requestedRoom,profile):null);
       try{
-        session=await api(joinUrl,{name,...(previous?.token?{token:previous.token,resumeOnly:!old}:{})},false);
+        session=await api(joinUrl,{...profile,...(previous?.token?{token:previous.token,resumeOnly:!old}:{})},false);
       }catch(error){
+        if(error.status===410&&error.together){
+          forgetSession(requestedRoom);clearReturn(requestedRoom);blockAutoJoin(requestedRoom);
+          $('welcome-copy').textContent=error.message;
+        }
         if(!previous||!error.together||!(error.status===401||!old&&error.status===409))throw error;
         forgetSession(requestedRoom);
-        session=await api(joinUrl,{name},false);
+        session=await api(joinUrl,profile,false);
       }
-    }else session=await api('/api/rooms',{name},false);
+    }else session=await api('/api/rooms',profile,false);
     joinFailures=0;clearReturn(session.room);
-    rememberSession(session,name);requestedRoom=session.room;history.replaceState(null,'','?room='+session.room);
+    try{localStorage.removeItem('together-removed:'+session.room);}catch{}
+    const temporary=profile.avatar&&profile.avatar!==session.avatar;
+    const keepPreference=old&&storedProfile()?.avatar;
+    const preferred=temporary?profile:session;
+    rememberProfile(session,keepPreference?null:preferred);
+    if(temporary)toast('Аватарка занята. Для этой комнаты выбрали другую. Твой выбор сохранён.');
+    requestedRoom=session.room;history.replaceState(null,'','?room='+session.room);
     $('new-room').hidden=true;$('welcome').close();$('invite').disabled=false;$('leave-room').hidden=false;
     for(const key of ['mic','camera','call-mode','share-screen','share-audio','mute-call','mic-processing','mic-test','chat-input','send'])$(key).disabled=false;
     updateScreenButton();
@@ -1028,11 +1331,18 @@ async function enter(e){
       scheduleJoinRetry();
       return;
     }
-    toast(error.message);
+    $('welcome-copy').textContent=error.message;
     if(error.status===404){$('welcome-title').textContent='Эта комната недоступна';$('welcome-copy').textContent='Ссылка сохранена. Попроси ведущего проверить комнату или вернись на главную, чтобы создать новую.';$('join-button').textContent='Повторить вход';$('new-room').hidden=false;}
-  }finally{joining=false;$('join-button').disabled=false;}
+  }finally{
+    joining=false;
+    $('join-button').disabled=$('name').disabled=false;
+    if($('join-button').textContent==='Входим…')updateJoinButton();
+  }
 }
 
+function outgoingMedia(){
+  return {screenActive:!!displayCapture,cameraActive:media.getVideoTracks().some(t=>t.enabled&&t.readyState==='live')};
+}
 function makePeer(id) {
   const pc = new RTCPeerConnection({iceServers:config.iceServers});
   const stream = new MediaStream();
@@ -1078,7 +1388,7 @@ function makePeer(id) {
     if (pc.connectionState === 'failed' && initiator && !peer.restarted) {peer.restarted = true;pc.restartIce();}
   };
   refreshPeerStatus(id,peer);
-  command('signal',{to:id,signal:{hello:true,screenActive:!!displayCapture,canShare:!!config.localSourceOwner}}).catch(() => {});
+  command('signal',{to:id,signal:{hello:true,...outgoingMedia(),canShare:!!config.localSourceOwner}}).catch(() => {});
   return peer;
 }
 function signal(from, input) {
@@ -1100,6 +1410,10 @@ async function applySignal(from, peer, input) {
     // Ignore a late hello or an old start arriving after a newer stop.
     if(!peer.screenRevision||revision>peer.screenRevision){
       peer.screenRevision=revision;
+      if(typeof input.cameraActive==='boolean'&&input.cameraActive!==peer.cameraActive){
+        peer.cameraActive=input.cameraActive;
+        if(peer.stream.getVideoTracks().length)attach(from,peer.stream);
+      }
       peer.screenActive=input.screenActive;
       if(peer.screen.getTracks().length)attachScreen(from,peer.screenActive?peer.screen:null);
     }
@@ -1108,7 +1422,7 @@ async function applySignal(from, peer, input) {
   if (input.hello) {
     peer.canShare=input.canShare===true;
     peer.ready = true;
-    if (!peer.helloAnswered) {peer.helloAnswered = true;await command('signal',{to:from,signal:{hello:true,screenActive:!!displayCapture,canShare:!!config.localSourceOwner}});}
+    if (!peer.helloAnswered) {peer.helloAnswered = true;await command('signal',{to:from,signal:{hello:true,...outgoingMedia(),canShare:!!config.localSourceOwner}});}
     if (peer.initiator && !pc.localDescription && !peer.makingOffer) await pc.onnegotiationneeded();
     return;
   }
@@ -1301,7 +1615,17 @@ async function toggle(kind) {
     updateDevices();
   } finally { $(key).disabled = !!owner&&!session; }
 }
-function updateDevices(){for(const [kind,key]of [['audio','mic'],['video','camera']]){const on=media.getTracks().some(t=>t.kind===kind&&t.enabled&&t.readyState==='live');$(key).classList.toggle('on',on);$(key).querySelector('i').textContent=on?'вкл.':'выкл.';$(key).setAttribute('aria-pressed',String(on));}attach(session.id,media);}
+function updateDevices(){
+  for(const [kind,key] of [['audio','mic'],['video','camera']]){
+    const on=media.getTracks().some(t=>t.kind===kind&&t.enabled&&t.readyState==='live');
+    const changed=$(key).classList.contains('on')!==on;
+    $(key).classList.toggle('on',on);
+    $(key).querySelector('i').textContent=on?'вкл.':'выкл.';
+    $(key).setAttribute('aria-pressed',String(on));
+    if(kind==='video'&&changed)announceMedia();
+  }
+  attach(session.id,media);
+}
 function updateScreenButton() {
   const button=$('share-screen');
   const supported=!!navigator.mediaDevices?.getDisplayMedia;
@@ -1319,7 +1643,7 @@ async function stopScreenShare() {
   for(const track of capture.getTracks())track.stop();
   updateScreenButton();
   if(session)attachScreen(session.id,null);
-  await Promise.all([announceScreen(false),sendTrack('screen',null),sendTrack('screenAudio',null)]);
+  await Promise.all([announceMedia(),sendTrack('screen',null),sendTrack('screenAudio',null)]);
 }
 // A successful POST only means the server received the message. The viewer
 // may have lost SSE while the underlying video connection stayed alive.
@@ -1332,8 +1656,9 @@ async function sendScreenState(to,peer){
   catch{} // repairCalls retries the latest unacknowledged state
   finally{if(peer.sendingScreen===update)peer.sendingScreen=null;}
 }
-function announceScreen(screenActive) {
-  const update={screenActive,screenRevision:++screenRevision};
+function announceMedia() {
+  // Send both flags in the same acknowledged update, including on reconnect.
+  const update={...outgoingMedia(),screenRevision:++screenRevision};
   return Promise.all([...peers].map(([id,peer])=>{
     peer.pendingScreen=update;
     return sendScreenState(id,peer);
@@ -1376,7 +1701,7 @@ async function toggleScreenShare() {
     attachScreen(current.id,capture);
     focusedTile=screenCards.get(current.id)||null;
     setCallView(true);
-    await Promise.all([announceScreen(true),sendTrack('screen',video),sendTrack('screenAudio',capture.getAudioTracks()[0]||null)]);
+    await Promise.all([announceMedia(),sendTrack('screen',video),sendTrack('screenAudio',capture.getAudioTracks()[0]||null)]);
     if(excludedUnsafeAudio) {
       $('call-note').textContent='Показ идёт без звука: браузер не смог исключить звук Together. Для передачи звука выбери отдельную вкладку или обнови Chrome.';
     } else if(!withAudio) {
@@ -1438,11 +1763,10 @@ function uploadFile(file) {
 }
 $('diagnostics').ontoggle=async()=>{if($('diagnostics').open)$('diagnostics-output').value=await connectionReport();};
 $('copy-diagnostics').onclick=async()=>{const report=await connectionReport();$('diagnostics-output').value=report;try{await navigator.clipboard.writeText(report);toast('Диагностика скопирована. Отправь её в чат.');}catch{$('diagnostics-output').select();toast('Нажми Ctrl+C, чтобы скопировать отчёт');}};
-$('new-room').onclick=()=>{clearTimeout(retryJoin);if(joining)return;if(requestedRoom)forgetSession(requestedRoom);requestedRoom=null;history.replaceState(null,'','/');$('welcome-title').textContent='Твой вечер начинается здесь.';$('welcome-copy').textContent='Создай комнату и отправь друзьям новую ссылку.';$('join-button').textContent='Создать комнату ↗';$('new-room').hidden=true;};
+$('new-room').onclick=()=>{clearTimeout(retryJoin);if(joining)return;if(requestedRoom)forgetSession(requestedRoom);requestedRoom=null;history.replaceState(null,'','/');$('welcome-title').textContent='Твой вечер начинается здесь.';$('welcome-copy').textContent='Создай комнату и отправь друзьям новую ссылку.';updateJoinButton();$('new-room').hidden=true;};
 $('host-selector').onchange=()=>transferHost($('host-selector').value);
 $('leave-room').onclick=()=>leaveRoom();
-$('join-form').onsubmit=enter;try{$('name').value=localStorage.getItem('together-name')||'';}catch{}
-if(requestedRoom){$('welcome-title').textContent='Тебя уже ждут.';$('welcome-copy').textContent='Зайди в комнату и устройтесь поудобнее. Фильм лучше смотреть вместе.';$('join-button').textContent='Присоединиться ↗';}$('welcome').addEventListener('cancel',e=>e.preventDefault());$('welcome').showModal();if(requestedRoom&&savedSession(requestedRoom))enter({preventDefault(){}});
+installProfiles();
 $('invite').onclick=async()=>{
   const roomId=session?.room;
   if(!roomId)return;
@@ -1468,6 +1792,16 @@ $('screen').ondragover=event=>event.preventDefault();
 $('screen').ondrop=event=>{event.preventDefault();uploadFile(event.dataTransfer.files[0]);};
 
 $('play').onclick=requestPlayPause;
+if(navigator.mediaSession?.setActionHandler){
+  // Headset and system controls send explicit actions, never a toggle.
+  navigator.mediaSession.setActionHandler('pause',pauseRoom);
+  navigator.mediaSession.setActionHandler('play',()=>{
+    if(!version||!connected)return;
+    if(!playbackIntent())requestPlayPause();
+    else if(autoplayBlocked)$('enable-play').click();
+    else syncPlayback();
+  });
+}
 $('back').onclick=()=>seekBy(-10);
 $('seek').onpointerdown=()=>{isScrubbing=host();};
 $('seek').oninput=()=>{isScrubbing=true;updateTime();};
@@ -1483,7 +1817,7 @@ window.addEventListener('pointerup',()=>setTimeout(stopScrubbing,0));
 
 const timeline=$('seek').parentElement,seekPreview=$('seek-preview');
 timeline.addEventListener('pointermove',event=>{
-  const duration=streamCatalog?.duration||(Number.isFinite(movie.duration)?movie.duration:0);
+  const duration=streamCatalog?.duration||room?.video?.youtubeDuration||(Number.isFinite(movie.duration)?movie.duration:0);
   if(!version||duration<=0)return;
   const {left,width}=timeline.getBoundingClientRect();
   if(width<=15)return;
@@ -1505,7 +1839,7 @@ movie.addEventListener('loadedmetadata',()=>{
   scheduleWatch();
 });
 movie.addEventListener('error',()=>{
-  if(!version||!currentStream||streamPlayer)return;
+  if(!version||room?.video?.anime||!currentStream||streamPlayer)return;
   sourceLoading=false;
   sourceFailed=true;
   const source=mediaSource;
@@ -1516,36 +1850,86 @@ movie.addEventListener('error',()=>{
 });
 movie.addEventListener('loadeddata',()=>{mediaRetryCount=0;});
 movie.addEventListener('ended',()=>{
-  if(room?.video?.growing){mediaWaiting=true;scheduleWatch();return;}
-  if(filmEnded())writePlayback('ended',movie.duration,room.playback.sequence);
+  if(room?.video?.growing){scheduleWatch();return;}
+  if(filmEnded())writePlayback('ended',movie.duration+(room.video.offset||0),room.playback.sequence);
   scheduleWatch();
 });
+movie.addEventListener('seeking',stopPreload);
 for(const event of ['play','pause','waiting','playing','seeking','seeked','canplay','progress'])movie.addEventListener(event,()=>{
-  if(event==='pause'&&connected&&!sourceLoading&&!unlocking&&!movie.ended&&
-    room?.playback.phase==='playing'&&serverNow()>=room.playback.at)heldPlayback=room.playback;
-  if(event==='waiting')mediaWaiting=true;
-  if(event==='playing'||(event==='canplay'||event==='seeked')&&movie.readyState>=3)mediaWaiting=false;
-  if(event==='playing'&&room?.playback.phase==='playing'&&!unlocking)playedVersion=version;
+  if(room?.video?.anime)return;
+  if(event==='play'&&nativeFilmControls()&&!movie.paused&&connected&&!sourceLoading&&!unlocking&&
+      !playAttempt&&!heldPlayback&&!movie.error){
+    autoplayBlocked=false;
+    if(room?.playback.phase==='paused')requestPlayPause();
+  }
+  if(event==='seeked'){
+    const internal=internalSeek?.version===version&&Math.abs(movie.currentTime-internalSeek.target)<.5;
+    internalSeek=null;
+    if(!internal&&nativeFilmControls()&&host()&&connected&&!sourceLoading&&!unlocking&&!pendingSeek&&
+        !movie.ended&&Math.abs(movie.currentTime+(room.video.offset||0)-targetPosition())>.6){
+      seekTo(movie.currentTime+(room.video.offset||0));
+      return;
+    }
+  }
+  if(event==='pause'&&movie.paused&&connected&&!sourceLoading&&!unlocking&&!movie.ended&&
+     !autoplayBlocked&&!sourceFailed&&!movie.error&&room?.playback.phase==='playing'&&
+     serverNow()>=room.playback.at&&!heldPlayback){
+    if(changingView())syncPlayback();
+    else if(playedVersion===version&&!movie.seeking&&(iphone||movie.readyState>=3)){
+      if(iphone&&nativeFullscreen&&!inFilmPip())deferFullscreenPause();
+      else pauseRoom();
+    }
+  }
+  if(event==='playing'&&room?.playback.phase==='playing'&&!unlocking){
+    playedVersion=version;
+    if(viewChange?.pendingPause&&!movie.paused)viewChange=null;
+  }
   if(event==='seeked'||event==='canplay')syncPlayback();
   updateBufferDisplay();
   scheduleWatch();
 });
 $('enable-play').onclick=async()=>{
+  if(animePlayer){animePlayer.retry();return;}
   if(unlocking)return;
   unlocking=true;
+  const source=mediaSource;
+  let timeout;
   try {
-    await movie.play();
-    autoplayBlocked=false;
-  }catch{toast('Не удалось включить просмотр');}
-  finally {
+    if(autoplayBlocked&&room?.playback.phase==='playing'&&movie.readyState>0){
+      const target=Math.max(0,targetPosition()-(room.video.offset||0));
+      if(Math.abs(target-movie.currentTime)>.4)moveFilmClock(target);
+    }
+    await Promise.race([movie.play(),new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(new Error('timeout')),8000);
+    })]);
+    if(source===mediaSource)autoplayBlocked=false;
+  }catch(error){
+    if(source===mediaSource){
+      if(error.message==='timeout'){
+        autoplayBlocked=false;
+        retryMedia();
+      }else{
+        autoplayBlocked=error.name==='NotAllowedError';
+        toast('Не удалось включить просмотр');
+      }
+    }
+  }finally {
+    clearTimeout(timeout);
     unlocking=false;
-    syncPlayback();
+    if(source===mediaSource)syncPlayback(true);
     updateBufferDisplay();
     scheduleWatch();
   }
 };
-$('mute').onclick=()=>{movie.muted=!movie.muted;$('mute').textContent=movie.muted?'⊘':'♪';};
-$('volume').oninput=()=>{movie.volume=Number($('volume').value);movie.muted=false;$('mute').textContent='♪';};
+function setFilmMuted(muted){
+  mutedForAutoplay=false;
+  movie.muted=muted;
+  animePlayer?.volume();
+  updateFilmSound();
+}
+$('mute').onclick=()=>setFilmMuted(!movie.muted);
+$('unmute-film').onclick=()=>setFilmMuted(false);
+$('volume').oninput=()=>{movie.volume=Number($('volume').value);setFilmMuted(false);};
 $('quality').onchange=()=>{
   unavailableVariants.clear();
   qualityPreference=$('quality').value;
@@ -1566,36 +1950,101 @@ function hideFullscreenControls() {
 function showFullscreenControls() {
   clearTimeout(fullscreenTimer);
   player.classList.remove('idle-controls');
-  if(fullscreen())fullscreenTimer=setTimeout(hideFullscreenControls,2200);
+  if(fullscreen())fullscreenTimer=setTimeout(hideFullscreenControls,controlsIdleMs);
 }
 function fullscreenChanged() {
   refreshParticipantDrawer();
-  $('fullscreen').setAttribute('aria-label',fullscreen()?'Выйти из полного экрана':'Полный экран');
+  $('fullscreen').setAttribute('aria-label',fullscreen()?'Выйти из полного экрана':'На весь экран');
 }
 $('fullscreen').onclick=async()=>{
+  beginViewChange();
+  if(callView)setCallView(false);
   if(player.classList.contains('fullscreen-fallback')) {
     player.classList.remove('fullscreen-fallback');
     document.body.classList.remove('fullscreen-open');
     fullscreenChanged();
     return;
   }
-  try {
-    if(document.fullscreenElement===player)await document.exitFullscreen();
-    else await player.requestFullscreen();
-  }catch {
-    player.classList.add('fullscreen-fallback');
-    document.body.classList.add('fullscreen-open');
-    fullscreenChanged();
+  if(document.fullscreenElement===player){
+    await document.exitFullscreen().catch(()=>toast('Не удалось свернуть плеер'));
+    return;
   }
+  if(iphone&&version&&!room.video.anime&&movie.readyState>=1){
+    try{
+      if(movie.webkitEnterFullscreen&&movie.webkitSupportsFullscreen!==false){
+        movie.webkitEnterFullscreen();
+        return;
+      }
+      if(movie.webkitSetPresentationMode&&movie.webkitSupportsPresentationMode?.('fullscreen')){
+        movie.webkitSetPresentationMode('fullscreen');
+        return;
+      }
+    }catch{} // Keep Together's fullscreen available when Safari refuses the request.
+  }
+  if(player.requestFullscreen&&document.fullscreenEnabled!==false){
+    try{await player.requestFullscreen();return;}catch{}
+  }
+  player.classList.add('fullscreen-fallback');
+  document.body.classList.add('fullscreen-open');
+  fullscreenChanged();
 };
+let nativeFullscreen=false;
+function inFilmPip(){
+  return iphone&&(movie.webkitPresentationMode==='picture-in-picture'||document.pictureInPictureElement===movie);
+}
+function nativeFilmControls(){
+  return iphone&&(nativeFullscreen||movie.webkitDisplayingFullscreen||movie.webkitPresentationMode==='fullscreen'||inFilmPip());
+}
+function safariPip(){
+  return !!movie.webkitSetPresentationMode&&movie.webkitSupportsPresentationMode?.('picture-in-picture');
+}
+function refreshFilmPresentation(){
+  const button=$('film-pip'),active=inFilmPip();
+  button.hidden=!iphone||!version||!!room?.video?.anime||movie.readyState<1||
+    !(active||safariPip()||document.pictureInPictureEnabled&&movie.requestPictureInPicture);
+  button.setAttribute('aria-pressed',String(active));
+  button.title=active?'Вернуть видео на страницу':'Мини-плеер';
+  button.setAttribute('aria-label',button.title);
+}
+$('film-pip').onclick=async()=>{
+  try{
+    if(document.pictureInPictureElement===movie&&document.exitPictureInPicture)await document.exitPictureInPicture();
+    else if(safariPip()||movie.webkitPresentationMode==='picture-in-picture'){
+      movie.webkitSetPresentationMode(inFilmPip()?'inline':'picture-in-picture');
+    }else await movie.requestPictureInPicture();
+  }catch{toast('Не удалось переключить мини-плеер. Попробуй ещё раз во время просмотра.');}
+};
+for(const name of ['loadedmetadata','canplay','emptied','webkitpresentationmodechanged','webkitbeginfullscreen',
+  'webkitendfullscreen','enterpictureinpicture','leavepictureinpicture']){
+  movie.addEventListener(name,()=>{
+    if(!iphone)return;
+    const modeChanged=name==='webkitpresentationmodechanged';
+    if(name==='emptied'||name==='enterpictureinpicture'||modeChanged&&inFilmPip()){
+      nativeFullscreen=false;
+      viewChange=null;
+    }else if(name==='webkitbeginfullscreen'||modeChanged&&movie.webkitPresentationMode==='fullscreen'){
+      if(!nativeFullscreen)viewChange=null;
+      nativeFullscreen=true;
+    }else if(nativeFullscreen&&(name==='webkitendfullscreen'||modeChanged&&movie.webkitPresentationMode==='inline')){
+      nativeFullscreen=false;
+      returnToInline();
+    }
+    refreshFilmPresentation();
+    // Report PiP before iOS can suspend the page.
+    if(inFilmPip()&&!watchBusy){
+      clearTimeout(watchTimer);
+      shareWatchPosition();
+    }else scheduleWatch();
+  });
+}
 document.addEventListener('fullscreenchange',()=>{
+  beginViewChange();
   if(expandedScreen&&!expandedScreen.classList.contains('screen-fullscreen-fallback')&&document.fullscreenElement!==expandedScreen){expandedScreen.querySelector('.screen-expand')?.setAttribute('aria-label','Развернуть демонстрацию на весь экран');expandedScreen=null;screenReturn=null;}
   fullscreenChanged();
   renderStage();
 });
 $('participants-toggle').onclick=()=>setParticipantsOpen(!participantsOpen);
 $('participants-close').onclick=()=>setParticipantsOpen(false);
-window.addEventListener('keydown',event=>{if(event.key==='Escape'&&expandedScreen?.classList.contains('screen-fullscreen-fallback'))closeScreenFullscreen();});
 
 player.addEventListener('pointermove',event=>{
   if(!fullscreen()||event.pointerType==='touch')return;
@@ -1619,26 +2068,64 @@ $('mute-call').onclick=()=>setCallMuted(!callMuted);
 $('movie-mode').onclick=()=>setCallView(false);
 $('call-mode').onclick=()=>{focusedTile=null;setCallView(true);};
 $('call-focus').onchange=event=>{
+  beginViewChange();
   focusedTile=event.target.value===''?null:[...cards.values(),...screenCards.values()][Number(event.target.value)]||null;
   renderCallLayout();
 };
 $('share-screen').onclick=toggleScreenShare;
 $('camera-window').onclick=toggleCameraWindow;
 $('mic').onclick=()=>toggle('audio');$('camera').onclick=()=>toggle('video');$('chat-form').onsubmit=async e=>{e.preventDefault();const input=$('chat-input'),text=input.value.trim();if(!text)return;input.value='';try{await command('chat',{text});}catch(error){input.value=text;toast(error.message);}};
+// Reserve player keys even when a mouse click left focus on a button.
+// Cancel the native activation on every keydown, including auto-repeat.
 window.addEventListener('keydown',event=>{
-  if(fullscreen()) {
-    showFullscreenControls();
-    if(event.key==='Escape'&&player.classList.contains('fullscreen-fallback'))$('fullscreen').click();
+  if(event.defaultPrevented||event.isComposing||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||
+      document.querySelector('dialog[open]'))return;
+  if(fullscreen())showFullscreenControls();
+  if(event.key==='Escape'){
+    if(!$('mini-chat').hidden)chatOverlay(false);
+    else if(expandedScreen?.classList.contains('screen-fullscreen-fallback'))closeScreenFullscreen();
+    else if(player.classList.contains('fullscreen-fallback'))$('fullscreen').click();
+    return;
   }
-  if(['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)||document.querySelector('dialog[open]'))return;
-  if(event.code==='KeyM'&&!event.repeat&&session&&!event.metaKey&&!event.ctrlKey&&!event.altKey){event.preventDefault();$('mic').click();}
-  if(event.code==='Space'&&document.activeElement?.tagName!=='BUTTON'&&host()&&version){event.preventDefault();requestPlayPause();}
-  if(event.code==='ArrowRight'&&host()&&version){event.preventDefault();seekBy(10);}
-  if(event.code==='ArrowLeft'&&host()&&version){event.preventDefault();seekBy(-10);}
+  const target=document.activeElement;
+  if(!session||target?.isContentEditable||
+      target?.closest('input:not(#volume):not(#seek), textarea, select, [role="textbox"]'))return;
+  const key=event.code;
+  if(key==='KeyM'||key==='KeyC'){
+    if(key==='KeyC'&&$('stage-dock').hidden)return;
+    event.preventDefault();
+    if(event.repeat)return;
+    if(key==='KeyM')$('mic').click();
+    else{$('show-cameras').click();wakeStage();}
+    return;
+  }
+  if(key==='KeyF'){
+    event.preventDefault();
+    if(event.repeat)return;
+    if(expandedScreen)closeScreenFullscreen();
+    else if(!callView)$('fullscreen').click();
+    else if(focusedTile?.classList.contains('screen-tile'))openScreenFullscreen(focusedTile);
+    return;
+  }
+  if(!version)return;
+  if(key==='Space'||key==='KeyK'){
+    event.preventDefault();
+    if(connected&&!event.repeat)requestPlayPause();
+  }else if(key==='ArrowLeft'||key==='ArrowRight'){
+    event.preventDefault();
+    if(connected&&host()&&!event.repeat)seekBy(key==='ArrowRight'?10:-10);
+  }else if(key==='ArrowUp'||key==='ArrowDown'){
+    event.preventDefault();
+    const volume=$('volume');
+    if(key==='ArrowUp')volume.stepUp();
+    else volume.stepDown();
+    volume.dispatchEvent(new Event('input'));
+  }
 });
-window.addEventListener('beforeunload',()=>{
+window.addEventListener('pagehide',event=>{
+  stopPreload();clearSessionParts();
   cameraWindow?.close();
-  events?.close();
+  if(event.persisted)return;
   for(const track of [...media.getTracks(),...(displayCapture?.getTracks()||[])])track.stop();
 });
 function resumeConnection() {
@@ -1654,13 +2141,24 @@ document.addEventListener('visibilitychange',()=>{
   if(!document.hidden)resumeConnection();
 });
 window.addEventListener('online',resumeConnection);
-window.addEventListener('offline',()=>reconnect('watch_network'));
+window.addEventListener('offline',()=>{
+  // VPN route changes can emit offline even while the local server is healthy.
+  // SSE, watch and the heartbeat still detect actual failures on loopback.
+  if(!['127.0.0.1','localhost','[::1]'].includes(location.hostname))reconnect('watch_network');
+});
 setInterval(()=>{if(events&&Date.now()-lastRoomEvent>12000)reconnect('heartbeat_timeout');if(version){syncPlayback();updateBufferDisplay();}},1000);
 setInterval(()=>{if(connected)syncClock();},60000);
 
-$('retry-now').onclick=()=>{clearTimeout(reconnectTimer);reconnectTimer=null;reconnectAttempt=0;resumeConnection();};
+$('connection').onclick=$('retry-now').onclick=()=>{
+  if(!session||probing)return;
+  clearTimeout(reconnectTimer);reconnectTimer=null;reconnectAttempt=0;
+  reconnect('manual');
+};
 $('claim-host').onclick=()=>command('claimhost',{}).catch(error=>toast(error.message));
 installStage();
 installDevices();
 installControls();
 installLibrary();
+const animePicker=installAnime();
+const youtubePicker=installYoutube();
+const watchlistUI=installWatchlist();
